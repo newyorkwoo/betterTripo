@@ -132,10 +132,11 @@ def project_views_onto_mesh(mesh, views, strength: float = 1.0):
             mesh = project_front_image_onto_mesh(mesh, views[view], strength=strength, view=view,
                                                  covered=covered)
     if covered is not None and strength >= 1 and views.get('front') is not None and views.get('back') is not None:
-        from .surface_inpaint import surface_inpaint
+        from ...surface_inpaint import surface_inpaint
         faces = np.asarray(mesh.faces)
         out = surface_inpaint(np.asarray(_extract_texture(mesh), np.float32) / 255, (covered > 0.95).astype(np.float32),
-                              np.asarray(mesh.vertices, np.float32), faces, np.asarray(mesh.visual.uv), faces, keep_seen=True)
+                              np.asarray(mesh.vertices, np.float32), faces, np.asarray(mesh.visual.uv), faces, keep_seen=True,
+                              skip_rim=3)
         _set_texture(mesh, Image.fromarray(np.round(out * 255).astype(np.uint8)))
     return mesh
 

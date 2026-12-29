@@ -85,7 +85,7 @@ class Tools(unittest.TestCase):
     def test_unseen_texture_is_filled_along_the_surface(self):
         # Two balls share an atlas: a blue one with an unseen side, next to it a red one.
         import xatlas
-        from hy3dgen.texgen.utils.surface_inpaint import _raster, surface_inpaint
+        from hy3dgen.surface_inpaint import _raster, surface_inpaint
         a = trimesh.creation.icosphere(subdivisions=4)
         both = trimesh.util.concatenate([a, a.copy().apply_translation([3, 0, 0])])
         vmap, faces, uv = xatlas.parametrize(both.vertices, both.faces)

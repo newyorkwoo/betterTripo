@@ -201,6 +201,8 @@ class AutoRigger:
                     arm_side = arm_side[nn] if arm_side is not None else None
                 Vt = torch.as_tensor(wv, dtype=torch.float32, device=self.device)
                 Ft = torch.as_tensor(wf, dtype=torch.int64, device=self.device)
+                # without the contact the limb is thinner: a joint can end up just outside it
+                moved = sorted(set(moved) | set(fix_joints_inside(skeleton, Vt, Ft)))
 
         t = time.time()
         idx, w, skin_info = compute_skin_weights(wv, wf, skeleton, self.device, max_influences=self.max_influences,

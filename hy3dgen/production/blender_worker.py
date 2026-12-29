@@ -306,6 +306,13 @@ def stage_bake():
     if JOB.get('cut'):
         apply_cut(low, np.load(JOB['cut']))
     unwrap(low)
+    me = low.data                    # for repairing the maps afterwards
+    me.calc_loop_triangles()
+    loops = np.array([t.loops[:] for t in me.loop_triangles], np.int32)
+    uv = np.empty(2 * len(me.loops), np.float32)
+    me.uv_layers.active.data.foreach_get('uv', uv)
+    np.savez(path('unwrapped.npz'), vertices=np.array([v.co[:] for v in me.vertices], np.float32),
+             faces=np.array([t.vertices[:] for t in me.loop_triangles], np.int32), uv=uv.reshape(-1, 2), uv_faces=loops)
     bpy.ops.wm.save_as_mainfile(filepath=path('work.blend'), check_existing=False)
     size, res = max(high.dimensions), JOB['texture_size']
     if not high.data.materials:

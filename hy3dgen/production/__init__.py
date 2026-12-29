@@ -203,9 +203,23 @@ def _repair_normals(rgb, min_z=0.3):
 
 
 def _repair_maps(work, ao_floor=0.35):
+    import cv2
     from PIL import Image
+    from ..surface_inpaint import surface_inpaint
     Image.MAX_IMAGE_PIXELS = None
     f = os.path.join(work, 'normal.png')
+    # Caps closing a cut (collar under the hair, armpits) are out of reach of the bake rays and stay
+    # zero in every map, which no real material is; their colours come from around them.
+    missed = ~np.any([np.asarray(Image.open(os.path.join(work, f'{n}.png')).convert('L')) > 0
+                      for n in ('basecolor', 'roughness', 'metallic')], axis=0)
+    d = np.load(os.path.join(work, 'unwrapped.npz'))
+    hit = cv2.erode((~missed).astype(np.uint8), np.ones((3, 3), np.uint8)).astype(np.float32)
+    if hit.any():
+        for n, mode in (('basecolor', 'RGB'), ('roughness', 'L'), ('metallic', 'L')):
+            g = os.path.join(work, f'{n}.png')
+            tex = np.asarray(Image.open(g).convert('RGB'), np.float32) / 255
+            tex = surface_inpaint(tex, hit, d['vertices'], d['faces'], d['uv'], d['uv_faces'], keep_seen=True)
+            Image.fromarray(np.round(tex * 255).astype(np.uint8)).convert(mode).save(g)
     Image.fromarray(_repair_normals(np.asarray(Image.open(f).convert('RGB')))).save(f)
     # Faces buried where locks cross bake to pure black; real crevices never need to be that dark.
     f = os.path.join(work, 'ao.png')

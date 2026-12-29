@@ -3,7 +3,7 @@ import numpy as np
 import torch
 from PIL import Image
 
-from .surface_inpaint import surface_inpaint
+from ...surface_inpaint import surface_inpaint
 
 # The camera set of the paint pipeline: front, sides, back, top, bottom.
 CAMERAS = ((0, 0), (0, 90), (0, 180), (0, 270), (90, 0), (-90, 180))

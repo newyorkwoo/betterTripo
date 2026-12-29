@@ -177,12 +177,13 @@ def _diffuse(pos, normals, edges, known, col):
 
 
 def surface_inpaint(texture, trust, vtx_pos, pos_idx, vtx_uv, uv_idx,
-                    min_island=1e-4, erode=0, max_stain=6e-4, min_contact=0.25, keep_seen=False, return_known=False):
+                    min_island=1e-4, erode=0, max_stain=6e-4, min_contact=0.25, keep_seen=False, skip_rim=0, return_known=False):
     """texture: HxWx3 float in [0, 1]; trust: HxW, 0 where no view saw the texel,
     up to 1 where one saw it head on; vtx_uv: glTF/OpenGL style, v pointing up.
 
     min_island is the smallest trusted patch worth keeping, as a fraction of the total area.
     keep_seen leaves every trusted texel exactly as it is and only fills the rest.
+    skip_rim takes the fill colours from that many vertices inside the seen region, past an ink outline.
     """
     tex = np.ascontiguousarray(texture, dtype=np.float32)
     h, w = tex.shape[:2]
@@ -217,7 +218,8 @@ def surface_inpaint(texture, trust, vtx_pos, pos_idx, vtx_uv, uv_idx,
         if not kept.any() or (kept == known).all():
             break
         known = kept
-    fill = _diffuse(pos, normals, edges, known, col)
+    source = _clean(known, edges, area, n, 0, skip_rim) if skip_rim else known
+    fill = _diffuse(pos, normals, edges, source, col)
     out = _compose(fid, bary, faces, tex, ok, fill.astype(np.float32), known.astype(np.float32), keep_seen)
 
     # Gutters copy the nearest chart texel so that mipmaps and filtering stay clean.
