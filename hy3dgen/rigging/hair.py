@@ -50,6 +50,24 @@ def _smoothstep(x):
     return x * x * (3 - 2 * x)
 
 
+def _chin_height(v, axis_x, neck_y, root_y, H, forward):
+    """Height of the chin: walking down the middle of the face, the first place where the profile steps back.
+
+    Returns ``root_y`` when there is no such step (a mask, a beard, a scarf up to the mouth).
+    """
+    mid = np.abs(v[:, 0] - axis_x) < 0.02 * H
+    seen = []
+    for y in np.arange(root_y, neck_y - 0.04 * H, -0.01 * H):
+        band = mid & (np.abs(v[:, 1] - y) < 0.006 * H)
+        if not band.any():
+            continue
+        front = (forward * v[band, 2]).max()
+        if len(seen) and front < max(z for _, z in seen[-3:]) - 0.025 * H:
+            return seen[-1][0] - 0.005 * H
+        seen.append((y, front))
+    return root_y
+
+
 def build(V, F, idx, w, names, parents, positions, hair, forward=1.0):
     """Add hair chains to a rig. Returns None for short hair, else a dict with the extended rig and chain ids."""
     V, F = np.asarray(V, float), np.asarray(F)
@@ -81,21 +99,29 @@ def build(V, F, idx, w, names, parents, positions, hair, forward=1.0):
     lost[size.argmax()] = False
     h = h | (lost[piece] & ~h)
 
+    # The lower face is thin enough to look like hair. It belongs to the head, and so do the locks resting on it:
+    # in front, hair only starts to swing below the chin. The throat is not hair at all.
+    z = forward * (v[:, 2] - positions[neck, 2])
+    ahead = z > 0.02 * H
+    chin = _chin_height(v, axis_x, positions[neck, 1], root_y, H, forward)
+    face = ahead & (v[:, 1] >= chin) & (v[:, 1] < root_y)
+    if chin < root_y:
+        h = h & ~(ahead & (v[:, 1] < chin) & (np.abs(v[:, 0] - axis_x) < 0.03 * H))
+
     # distance along the hair, measured from where it leaves the skull
     he = E[h[E[:, 0]] & h[E[:, 1]]]
     length = np.linalg.norm(v[he[:, 0]] - v[he[:, 1]], axis=1) + 1e-9
     graph = coo_matrix((np.r_[length, length], (np.r_[he[:, 0], he[:, 1]], np.r_[he[:, 1], he[:, 0]])),
                        shape=(n, n)).tocsr()
-    roots = np.nonzero(h & (v[:, 1] >= root_y))[0]
+    roots = np.nonzero(h & ((v[:, 1] >= root_y) | face))[0]
     if not len(roots):
         return None
     s = dijkstra(graph, indices=roots, min_only=True)
-    hang = h & np.isfinite(s) & (s > 0) & (v[:, 1] < root_y)
+    hang = h & np.isfinite(s) & (s > 0) & (v[:, 1] < root_y) & ~face
     if hang.sum() < 40 or np.percentile(s[hang], 95) < 0.08 * H:
         return None
 
-    z = forward * (v[:, 2] - positions[neck, 2])
-    front = hang & (z > 0.02 * H)
+    front = hang & ahead
     back = hang & ~front
     # lateral coordinate relative to the local width of the back hair, so columns fan out with it
     u = np.zeros(n)
@@ -144,6 +170,11 @@ def build(V, F, idx, w, names, parents, positions, hair, forward=1.0):
     if not chains:
         return None
     W = W[:, :len(names)]
+    if chin < root_y:  # hold the jaw to the head, fading out towards the neck
+        rigid = (_smoothstep((z - 0.02 * H) / (0.03 * H)) * _smoothstep((v[:, 1] - chin) / (0.01 * H) + 1)
+                 * ~hang)[:, None]
+        base *= 1 - rigid
+        base[:, head] += rigid[:, 0]
 
     # Marching cubes welds hair to the back and shoulders. Open those contacts, or the sheet tears when it swings.
     tri = inv[F]
@@ -163,9 +194,6 @@ def build(V, F, idx, w, names, parents, positions, hair, forward=1.0):
     soft = np.where(soft.sum(1, keepdims=True) > 1e-6, soft, top[:, :4])
     soft /= soft.sum(1, keepdims=True)
     new_idx, new_w = order[:, :4].copy(), soft
-    new_idx[~hang, :], new_w[~hang, :] = 0, 0
-    k = min(4, idx.shape[1])
-    new_idx[~hang, :k], new_w[~hang, :k] = idx[first][~hang, :k], w[first][~hang, :k]
     pos = np.array(pos)
     return {'names': names, 'parents': parents, 'positions': pos, 'joint_indices': new_idx[inv],
             'joint_weights': new_w[inv], 'faces': F[keep], 'cut_faces': int((~keep).sum()), 'chains': np.array(chains), 'hanging': hang[inv]}

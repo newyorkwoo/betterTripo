@@ -210,6 +210,32 @@ def _trace_hanging_arm(V, sgn, lat, dep, c_lat, half_w, sh, y_stop, H, bin_size)
     return line
 
 
+def _straighten_fused_top(line, sh, lat, dep, H):
+    """Repair the part of a traced arm that is fused to the torso.
+
+    There a slice shows arm and chest as one run, so its middle jumps towards the chest. Walk up from the
+    clean forearm; from the first jump on, continue in the direction of the clean arm below it.
+    Returns (line, shoulder); both are unchanged when the trace has no jump.
+    """
+    line, n = line.copy(), len(line)
+    for i in range(n - 11, -1, -1):  # needs 10 clean slices below
+        if max(abs(line[i, lat] - line[i + 1, lat]), abs(line[i, dep] - line[i + 1, dep])) <= 0.015 * H:
+            continue
+        a, b = line[i + 1], line[i + 10]
+        slope = (a - b) / (a[UP] - b[UP])  # change per unit of height
+        slope[dep] = 0.0  # a short forearm trend overshoots in depth
+        for k in range(i + 1):
+            line[k] = a + slope * (line[k, UP] - a[UP])
+        new = a + slope * (sh[UP] - a[UP])
+        sh = sh.copy()
+        sh[dep] = new[dep]
+        # never further in than the torso estimate, never further out than the arm itself
+        lo, hi = sorted((sh[lat], line[0, lat]))
+        sh[lat] = np.clip(new[lat], lo, hi)
+        break
+    return line, sh
+
+
 def _along(polyline, frac):
     seg = np.linalg.norm(np.diff(polyline, axis=0), axis=1)
     cum = np.r_[0, np.cumsum(seg)]
@@ -385,6 +411,8 @@ def build_humanoid_skeleton(vertices: np.ndarray, include_fingers: bool = True) 
         line = _trace_hanging_arm(V, sgn, lat, dep, c_lat, half_w, sh, y0 + 0.2 * H, H, bin_size)
         if line is not None and np.linalg.norm(line[-1] - sh) > 0.25 * H:
             # hanging arm: joints on the traced centreline (by arc length from the shoulder)
+            line, sh = _straighten_fused_top(line, sh, lat, dep, H)
+            clav[dep] = 0.65 * chest[dep] + 0.35 * sh[dep]
             poly = np.vstack([sh[None], line])
             el, wr, tip = _along(poly, 0.36), _along(poly, 0.78), poly[-1]
             meta['arm_mode'][side] = 'traced'

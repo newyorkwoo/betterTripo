@@ -19,7 +19,7 @@ from .skinning import winding_number, forward_kinematics, linear_blend_skinning,
 
 @torch.no_grad()
 def fix_joints_inside(skeleton: Skeleton, verts: torch.Tensor, faces: torch.Tensor,
-                      knn: int = 32, samples: int = 48, max_depth_rel: float = 0.2):
+                      knn: int = 32, samples: int = 48, max_depth_rel: float = 0.2, max_move_rel: float = 0.06):
     """Move joints that sit outside the mesh into the nearest part of the volume.
 
     For each outside joint: take its nearest surface points, march inwards along their averaged
@@ -55,7 +55,10 @@ def fix_joints_inside(skeleton: Skeleton, verts: torch.Tensor, faces: torch.Tens
         last = first
         while last + 1 < samples and inside[last + 1]:
             last += 1
-        P[j] = ray[(first + last) // 2]
+        target = ray[(first + last) // 2]
+        if float((target - P[j]).norm()) > max_move_rel * diag:
+            continue  # that is another body part (an elbow pushed into the chest): let validation report it
+        P[j] = target
         moved.append(skeleton.names[j])
     skeleton.positions = P.cpu().numpy().astype(np.float64)
     return moved
@@ -206,11 +209,18 @@ def validate_rig(skeleton: Skeleton, verts: np.ndarray, faces: np.ndarray,
             asym[a[2:]] = round(float(np.linalg.norm(pa - pb) / H), 4)
         worst = max(asym.values())
         checks['symmetry'] = {'pass': worst < 0.08, 'relative_mismatch': asym}
+        # a left joint on the right half of the body (or the reverse) is never a usable rig
+        mid = skeleton.positions[skeleton.index('Hips')][lat]
+        side = np.sign(skeleton.positions[skeleton.index('L_UpperArm')][lat] - mid)
+        crossed = [n for n, p in zip(skeleton.names, skeleton.positions)
+                   if n[:2] in ('L_', 'R_') and (p[lat] - mid) * (side if n[0] == 'L' else -side) < -0.01 * H]
+        checks['limb_sides'] = {'pass': not crossed, 'crossed': crossed}
         if worst >= 0.08:
             warnings.append('left/right joints differ by more than 8% of the height '
                             '(asymmetric pose or not a standing humanoid?)')
 
     required = ['hierarchy', 'joints_inside_mesh', 'weights', 'rest_pose_identity', 'pose_tests']
+    required += [k for k in ('limb_sides', 'symmetry') if k in checks]
 
     return {
         'pass': all(checks[k]['pass'] for k in required),

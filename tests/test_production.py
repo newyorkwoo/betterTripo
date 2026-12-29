@@ -22,6 +22,48 @@ class Tools(unittest.TestCase):
     def setUp(self):
         self.mesh = trimesh.creation.icosphere(subdivisions=5)
 
+    def test_arm_fused_to_chest_keeps_its_line(self):
+        from hy3dgen.rigging.skeleton import _straighten_fused_top
+        y = np.arange(0.5, 0.0, -0.01)
+        true = np.stack([0.2 + 0.3 * (0.5 - y), y, np.full_like(y, 0.05)], 1)
+        traced = true.copy()
+        traced[:12, 2] = 0.17  # upper slices see the chest
+        line, sh = _straighten_fused_top(traced, np.array([0.1, 0.55, 0.17]), 0, 2, 1.0)
+        self.assertLess(np.abs(line - true).max(), 0.005)
+        self.assertAlmostEqual(sh[2], 0.05, places=3)
+        same, sh2 = _straighten_fused_top(true, np.array([0.1, 0.55, 0.05]), 0, 2, 1.0)
+        np.testing.assert_allclose(same, true)
+        np.testing.assert_allclose(sh2, [0.1, 0.55, 0.05])
+
+    def test_chin_is_found_from_the_profile(self):
+        from hy3dgen.rigging.hair import _chin_height
+        y = np.arange(0.5, 1.0, 0.002)
+        face = np.stack([np.zeros_like(y), y, np.where(y > 0.82, 0.12, 0.06)], 1)
+        for forward in (1.0, -1.0):
+            chin = _chin_height(face * [1, 1, forward], 0.0, 0.8, 0.88, 1.0, forward)
+            self.assertAlmostEqual(chin, 0.82, delta=0.012)
+        flat = face * [1, 1, 0]
+        self.assertEqual(_chin_height(flat, 0.0, 0.8, 0.88, 1.0, 1.0), 0.88)
+
+    def test_limb_on_the_wrong_side_fails_the_rig(self):
+        import torch
+        import trimesh
+        from hy3dgen.rigging import AutoRigger
+        from hy3dgen.rigging.validate import validate_rig
+        parts = [trimesh.creation.capsule(height=h, radius=r).apply_transform(
+            trimesh.transformations.rotation_matrix(np.pi / 2, [1, 0, 0])).apply_translation(c) for h, r, c in (
+            (0.4, 0.14, (0, 1.2, 0)), (0.1, 0.1, (0, 1.65, 0)), (0.6, 0.07, (0.1, 0.5, 0)), (0.6, 0.07, (-0.1, 0.5, 0)),
+            (0.6, 0.045, (0.27, 1.1, 0)), (0.6, 0.045, (-0.27, 1.1, 0)))]
+        m = trimesh.util.concatenate(parts)
+        r = AutoRigger(device='cpu')(m, rig_type='humanoid')
+        sk = r.skeleton
+        a, b = sk.index('L_LowerArm'), sk.index('R_LowerArm')
+        sk.positions[[a, b]] = sk.positions[[b, a]]
+        rep = validate_rig(sk, np.asarray(m.vertices), np.asarray(m.faces), np.asarray(r.joint_indices),
+                           np.asarray(r.joint_weights), torch.device('cpu'))
+        self.assertFalse(rep['pass'])
+        self.assertFalse(rep['checks']['limb_sides']['pass'])
+
     def test_seams_are_not_holes(self):
         self.assertTrue(check_printability(seam_split(self.mesh))['print_ready'])
 
