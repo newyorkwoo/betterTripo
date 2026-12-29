@@ -51,16 +51,43 @@ def _run_blender(stage, work, timeout=900, **job):
         return json.load(f)
 
 
-def _retopo(work, **job):
+def _retopo_once(work, **job):
     """QuadriFlow can loop forever on some inputs: give each repair resolution its own time limit."""
     for res in (None, 400, 300, 450, 200):
         try:
-            rep = _run_blender('retopo', work, timeout=60, resolutions=[res], **job)
+            rep = _run_blender('retopo', work, timeout=120, resolutions=[res], **job)
         except subprocess.TimeoutExpired:
             continue
         if 'quadriflow' in rep['method']:
             return rep
     return _run_blender('retopo', work, timeout=120, resolutions=[], **job)
+
+
+def _retopo(work, target_quads, **job):
+    """Make a few and keep the most faithful one.
+
+    QuadriFlow now and then ruins a patch, depending on the exact count. Puffing up thin parts saves strands that
+    overlap, but on simple shapes it only takes faces away from the rest."""
+    tries = ((1.0, True), (0.93, True), (1.0, False))
+    dirs = [os.path.join(work, f'retopo{i}') for i in range(len(tries))]
+    for d in dirs:
+        os.makedirs(d, exist_ok=True)
+
+    def run(d, how):
+        try:
+            return _retopo_once(d, target_quads=int(how[0] * target_quads), thicken=how[1], **job)
+        except Exception as e:  # one good result is enough
+            return e
+    with ThreadPoolExecutor(len(tries)) as pool:
+        reps = list(pool.map(run, dirs, tries))
+    good = [i for i, r in enumerate(reps) if not isinstance(r, Exception)]
+    if not good:
+        raise reps[0]
+    best = min(good, key=lambda i: ('quadriflow' not in reps[i]['method'], reps[i]['lost_surface_pct']))
+    shutil.copytree(dirs[best], work, dirs_exist_ok=True)
+    for d in dirs:
+        shutil.rmtree(d)
+    return reps[best]
 
 
 def joint_part(name):
@@ -95,6 +122,20 @@ def _hair_rig(res, preset):
     toe, foot = pos[names.index('L_Toe_end')], pos[names.index('L_Foot')]
     return build(V, F, np.asarray(res.joint_indices), np.asarray(res.joint_weights), names, sk.parents, pos,
                  hair_mask(V, F, replace(sk, names=names)), forward=1.0 if toe[2] >= foot[2] else -1.0)
+
+
+def _validate_final(res, preset, faces, hair):
+    """Pose tests on what is delivered: cutting the hair free also removes the spots where it stuck to the body."""
+    from dataclasses import replace
+    import torch
+    from ..rigging.validate import validate_rig
+    J = len(res.skeleton.names)
+    home = list(range(len(hair['parents'])))
+    for j in range(J, len(home)):  # hair bones follow the body joint they hang from
+        home[j] = home[hair['parents'][j]]
+    idx, w = np.array(home)[hair['joint_indices']], np.asarray(hair['joint_weights'])
+    sk = replace(res.skeleton, names=_canonical_names(res.skeleton.names, preset))
+    return validate_rig(sk, res.mesh.vertices, faces, idx, w, torch.device('cpu'))['checks']['pose_tests']
 
 
 def _rig_low(work, rig_type, preset, clips):
@@ -133,6 +174,11 @@ def _rig_low(work, rig_type, preset, clips):
         cut_file = os.path.join(work, 'cut.npz')
         np.savez(cut_file, vertices=np.asarray(res.mesh.vertices), faces=faces,
                  hair=hair['hair'] if hair else np.zeros(len(res.mesh.vertices), bool))
+    checks = {k: bool(v['pass']) for k, v in res.report['checks'].items()}
+    if hair and not checks['pose_tests']:
+        poses = _validate_final(res, preset, faces, hair)
+        checks['pose_tests'] = bool(poses['pass'])
+        report['failed_joints'] = [n for n, v in poses['joints'].items() if not v['pass']]
     if rig_type == 'humanoid' and clips:
         from ..rigging.motions import FPS, add_hair_motion, solve_clips
         solved, report['clips'] = solve_clips(res.mesh.vertices, faces, idx, w, res.skeleton.positions,
@@ -145,8 +191,8 @@ def _rig_low(work, rig_type, preset, clips):
             data[f'clip_{name}_R'], data[f'clip_{name}_T'] = R, T
     out = os.path.join(work, 'rig.npz')
     np.savez(out, **data)
-    return out, cut_file, {**report, 'contacts_cut': cut_file is not None, 'pass': bool(res.report['pass']), 'num_joints': len(data['names']),
-                 'checks': {k: bool(v['pass']) for k, v in res.report['checks'].items()},
+    return out, cut_file, {**report, 'contacts_cut': cut_file is not None, 'pass': all(checks.values()), 'num_joints': len(data['names']),
+                 'checks': checks,
                  'warnings': res.report['warnings']}
 
 
@@ -203,8 +249,11 @@ def _repair_normals(rgb, min_z=0.3):
     return np.where(w > 1e-3, fixed, rgb)
 
 
-def _off_colour(rgb, hair):
-    """Texels on hair that are painted in some other colour: the drawing had the suit or armour there."""
+def _off_colour(rgb, hair, fid=None, faces=None):
+    """Texels on hair that are painted in some other colour: the drawing had the suit or armour there.
+
+    With ``fid`` (face of every texel) and ``faces`` the decision is also made over the surface, because the
+    texture of a strand's tip is cut into pieces too small to tell a stain from an ink line."""
     import cv2
     lab = cv2.cvtColor(rgb.astype(np.float32), cv2.COLOR_RGB2LAB)[..., 1:]
     main = np.median(lab[hair], axis=0)
@@ -215,8 +264,18 @@ def _off_colour(rgb, hair):
     off = hair & (np.linalg.norm(lab - t[..., None] * main, axis=-1) > limit)
     r = max(1, rgb.shape[0] // 1024)
     disc = lambda k: cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1))
-    off = cv2.morphologyEx(off.astype(np.uint8), cv2.MORPH_OPEN, disc(r))  # ink lines stay
-    return (cv2.dilate(off, disc(2 * r)) > 0) & hair
+    stain = cv2.morphologyEx(off.astype(np.uint8), cv2.MORPH_OPEN, disc(r))  # ink lines stay
+    out = cv2.dilate(stain, disc(2 * r)) > 0
+    if fid is not None:
+        n = len(faces)
+        bad, seen = (np.bincount(fid[m], minlength=n).astype(float) for m in (off, hair))
+        corners, nv = faces.ravel(), int(faces.max()) + 1
+        for _ in range(3):  # an ink line is thin, so its surroundings outvote it
+            bad, seen = (np.bincount(corners, np.repeat(a, 3), nv)[faces].sum(1) for a in (bad, seen))
+        stained = bad > 0.4 * np.maximum(seen, 1e-9)
+        near = hair & stained[np.maximum(fid, 0)]
+        out |= near & (cv2.dilate(off.astype(np.uint8), disc(2 * r)) > 0)
+    return out & hair
 
 
 def _repair_colours(tex, hit, d, hair):
@@ -231,7 +290,7 @@ def _repair_colours(tex, hit, d, hair):
         sel = inside & part[fid]
         good = (hit > 0) & sel
         if mine and good.any():
-            good &= ~_off_colour(tex, good)
+            good &= ~_off_colour(tex, good, fid, f)
         if good.any() and (sel & ~good).any():
             fill = surface_inpaint(tex, good.astype(np.float32), v, f[part], uv, uv_f[part], keep_seen=True, colours=6)
             out[sel] = fill[sel]

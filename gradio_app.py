@@ -1173,7 +1173,7 @@ def build_app():
                         )
                         with gr.Row():
                             prod_quads = gr.Slider(minimum=8000, maximum=50000, step=1000,
-                                                   value=20000 if args.detail == 'high' else 10000,
+                                                   value=32000 if args.detail == 'high' else 10000,
                                                    label='四邊面數量', min_width=100)
                             prod_tex = gr.Dropdown(label='烘焙貼圖尺寸', choices=[1024, 2048, 4096],
                                                    value=4096 if args.detail == 'high' else 2048, min_width=100)

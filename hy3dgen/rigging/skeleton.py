@@ -342,7 +342,18 @@ def add_mitten_fingers(skeleton, V, F):
     """
     from scipy.sparse import coo_matrix
     from scipy.sparse.csgraph import connected_components
+    from trimesh.remesh import subdivide
     V, H = np.asarray(V, float), float(skeleton.meta['height'])
+    # only the shape should count, not how finely it happens to be meshed
+    mid = np.array([0.5 * (skeleton.positions[skeleton.index(f'{s}_Hand')]
+                           + skeleton.positions[skeleton.index(f'{s}_Hand_end')]) for s in 'LR'])
+    F = np.asarray(F)[(np.linalg.norm(V[F].mean(1)[:, None] - mid, axis=2) < 0.12 * H).any(1)]
+    if not len(F):
+        return None
+    for _ in range(4):
+        if np.linalg.norm(V[F[:, 0]] - V[F[:, 1]], axis=1).mean() < 0.002 * H:
+            break
+        V, F = subdivide(V, F)
     e = np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]])
     new = {}
     for side in 'LR':
@@ -361,7 +372,7 @@ def add_mitten_fingers(skeleton, V, F):
             wrist_side = order[:2][size[order[:2]] >= 6]
             if len(wrist_side) == 2:
                 parts = [np.nonzero(m & (lab == c))[0] for c in wrist_side]
-                if min(np.ptp(t[p]) for p in parts) > 0.015 * H:
+                if min(np.ptp(t[p]) for p in parts) > 0.009 * H and min(map(len, parts)) > 0.06 * m.sum():
                     found = level, sorted(parts, key=lambda p: t[p].max())
                     break
         if found is None:

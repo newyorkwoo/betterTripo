@@ -278,6 +278,57 @@ class Tools(unittest.TestCase):
         np.testing.assert_allclose(clips['run'][0][0], clips['run'][0][-1])
         np.testing.assert_allclose(clips['roll'][0][-1], np.tile(np.eye(3), (len(names), 1, 1)), atol=1e-6)
 
+    def test_side_picture_is_moved_onto_the_modelled_ear_piece(self):
+        import cv2
+        from hy3dgen.texgen.utils.view_align import align
+
+        def drawing(x):
+            img = np.full((800, 400, 4), 255, np.uint8)
+            img[..., :3] = 200
+            for r, c in ((40, 30), (28, 240), (12, 60)):
+                cv2.circle(img, (x, 300), r, (c, c, c, 255), -1)
+            return img
+        relief = drawing(180)[..., :3].astype(np.float32) / 255
+        mx, my = align(drawing(194), relief, np.ones((800, 400), bool), [(130, 250, 230, 350)])
+        self.assertAlmostEqual(float(mx[300, 180]), 194, delta=2)
+        self.assertAlmostEqual(float(my[300, 180]), 300, delta=2)
+        self.assertAlmostEqual(float(mx[700, 200]), 200, delta=1)  # far away nothing moves
+
+    def test_stained_strand_is_found_in_a_shredded_atlas(self):
+        from hy3dgen.production import _off_colour
+        n = 64  # every face owns a 4x4 block with a margin; neighbouring faces are far apart in the atlas
+        order = np.random.default_rng(0).permutation(n * n)
+        fid = np.full((8 * n, 8 * n), -1)
+        for k in range(16):
+            fid[2 + k // 4::8, 2 + k % 4::8] = order.reshape(n, n)
+        faces = np.arange(n * n)[:, None] + np.arange(3)  # a strip: face k touches k-1 and k+1
+        img = np.where((fid < 1000)[..., None], [0.15, 0.15, 0.2], [0.95, 0.5, 0.48])
+        off = _off_colour(img, fid >= 0, fid, faces)
+        self.assertGreater(off[(fid >= 0) & (fid < 980)].mean(), 0.98)
+        self.assertFalse(off[fid > 1020].any())
+
+    @unittest.skipUnless(find_blender(), 'needs Blender')
+    def test_retopology_keeps_every_strand_and_picks_the_better_try(self):
+        from hy3dgen.production import _retopo
+        from skimage import measure
+        g = np.mgrid[-1:1:120j, -1:1:120j, -1:1:120j]
+        d = np.sqrt((g ** 2).sum(0)) - 0.45
+        for x in np.linspace(-0.4, 0.4, 7):  # strands of 5 % thickness hanging side by side
+            y = np.clip(g[1], -0.95, 0)
+            d = np.minimum(d, np.sqrt((g[0] - x) ** 2 + (g[1] - y) ** 2 + (g[2] + 0.35) ** 2) - 0.05)
+        v, f, _, _ = measure.marching_cubes(d, 0, gradient_direction='descent')
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, 'm.glb')
+            m = trimesh.Trimesh(v, f)
+            self.assertGreater(m.volume, 0)
+            m.export(src)
+            rep = _retopo(tmp, source=src, target_quads=6000)
+            low = np.load(os.path.join(tmp, 'low.npz'))
+        self.assertLess(rep['lost_surface_pct'], 1)
+        self.assertEqual(rep['low']['boundary_edges'], 0)
+        self.assertEqual(trimesh.Trimesh(low['vertices'], low['faces']).euler_number, m.euler_number)
+
+
 
 @unittest.skipUnless(find_blender(), 'Blender not installed')
 class Pipeline(unittest.TestCase):

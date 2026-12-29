@@ -150,7 +150,10 @@ def build(V, F, idx, w, names, parents, positions, hair, forward=1.0):
     np.add.at(base, (np.arange(n)[:, None], idx[first]), w[first])
     for label, cw in groups:
         own = cw > 0.35
-        if own.sum() < 12 or np.percentile(s[own], 95) < 0.06 * H:
+        short = own.sum() < 12 or np.percentile(s[own], 95) < 0.06 * H
+        if not short and label.startswith('Front'):  # a lock lying on the shoulder is long, but does not hang
+            short = np.subtract(*np.percentile(v[own, 1], [95, 5])) < 0.06 * H
+        if short:
             W[:, head] += cw
             if label.startswith('Front'):  # too short to swing: no cut, it follows head and chest like skin
                 hang = hang & ~(cw > 0)
@@ -177,6 +180,20 @@ def build(V, F, idx, w, names, parents, positions, hair, forward=1.0):
                  * ~hang)[:, None]
         base *= 1 - rigid
         base[:, head] += rigid[:, 0]
+
+    # A lock that ends on the shoulder can go from head to shoulder within one long edge: ease that over a few.
+    free = ~hang & ((v[:, 1] < chin) | (np.abs(v[:, 0] - axis_x) > 0.05 * H)) & (v[:, 1] < root_y)
+    be = E[~hang[E[:, 0]] & ~hang[E[:, 1]]]
+    near = coo_matrix((np.ones(2 * len(be)), (np.r_[be[:, 0], be[:, 1]], np.r_[be[:, 1], be[:, 0]])), shape=(n, n)).tocsr()
+    count = np.maximum(np.asarray(near.sum(1)), 1)
+    for _ in range(30):
+        jump = np.abs(base[be[:, 0], head] - base[be[:, 1], head]) > 0.4
+        spot = np.zeros(n)
+        spot[be[jump].ravel()] = 1
+        spot = free & (near @ spot + spot > 0)
+        if not spot.any():
+            break
+        base[spot] = 0.5 * base[spot] + 0.5 * (near[spot] @ base) / count[spot]
 
     # Marching cubes welds hair to the back and shoulders. Open those contacts, or the sheet tears when it swings.
     tri = inv[F]

@@ -159,6 +159,12 @@ def project_views_onto_mesh(mesh, views, strength: float = 1.0):
     return mesh
 
 
+def _beside_head(verts, centre, rad):
+    """1 on what stands out sideways from the head (ear, headphones), 0 on face, cheek and hair cap."""
+    out = np.clip((np.abs(verts[:, 0] - centre[0]) / rad - 0.70) / 0.08, 0, 1)
+    return out * np.clip((centre[2] - 0.45 * rad - verts[:, 2]) / (0.1 * rad), 0, 1)
+
+
 def _vertex_weights(verts, faces, nz, vis, normal_min, normal_full, close_rings=2, min_area=2e-4):
     """How strongly each vertex takes the artwork, tidied over the welded surface.
 
@@ -260,6 +266,15 @@ def project_front_image_onto_mesh(
         z_front, f_front, (xmin, xmax, ymin, ymax) = _render_front_zbuffer(verts, faces, res=z_res)
         vnorms = _turn(np.asarray(mesh.vertex_normals, dtype=np.float32), view)
 
+        if view in ('left', 'right'):
+            from ...face_focus import face_region
+            from .view_align import fit_side_view
+            own = np.asarray(mesh.vertices, dtype=np.float32)
+            region = face_region(own, faces)
+            if region is not None:
+                region = (_turn(np.asarray(region[0], np.float32)[None], view)[0], region[1])
+            orig_rgba = fit_side_view(orig_rgba, verts, faces, vnorms, region)
+
         proj_rgb = np.zeros((th, tw, 3), dtype=np.float32)
         proj_w = np.zeros((th, tw), dtype=np.float32)
 
@@ -296,6 +311,8 @@ def project_front_image_onto_mesh(
                 # Side pictures never line up exactly with the front around the ears: let the front reach
                 # further round the head before they take over.
                 around = np.clip((1.5 - np.linalg.norm(verts - region[0], axis=1) / rad) / 0.3, 0, 1)
+                # ... but not over the piece on the ear: the side picture has been fitted to that.
+                around = around * (1 - _beside_head(verts, *region))
                 w_v = np.maximum(w_v, around * vis_v * np.clip((vnorms[:, 2] - 0.3) / 0.2, 0, 1))
         if spare_face:
             from ...face_focus import face_region
@@ -306,7 +323,7 @@ def project_front_image_onto_mesh(
                 head = np.clip((1.5 - np.linalg.norm(own - c, axis=1) / rad) / 0.2, 0, 1)
                 ahead = np.maximum(np.clip((own[:, 2] - c[2] + 0.75 * rad) / (0.15 * rad), 0, 1),
                                    np.clip((np.asarray(mesh.vertex_normals)[:, 2] - 0.15) / 0.2, 0, 1))
-                w_v = w_v * (1 - head * ahead)
+                w_v = w_v * (1 - head * ahead * (1 - _beside_head(own, c, rad)))
         # Hairline gaps in the picture (the fold behind the fringe, across an eye) show the old texture as
         # dark scratches. Whatever surface is visible there takes the artwork, however steep it is.
         g_res = max(z_res, 3072)

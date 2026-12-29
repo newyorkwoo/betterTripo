@@ -143,6 +143,144 @@ def warp_face(obj, grow, scale=1.0, gain=1.0):
     obj.data.update()
 
 
+def coords(obj):
+    co = np.empty(len(obj.data.vertices) * 3, np.float32)
+    obj.data.vertices.foreach_get('co', co)
+    return co.reshape(-1, 3).astype(np.float64)
+
+
+def set_coords(obj, co):
+    obj.data.vertices.foreach_set('co', np.asarray(co, np.float32).ravel())
+    obj.data.update()
+
+
+def thicken(obj, size):
+    """Puff up strands and other thin parts. Even quads are too coarse for them and tear or merge them."""
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    full = 0.045 * size  # parts thinner than this grow
+    me = obj.data
+    co = coords(obj)
+    nrm = np.empty(len(co) * 3, np.float32)
+    me.vertices.foreach_get('normal', nrm)
+    nrm = nrm.reshape(-1, 3)
+    tree = BVHTree.FromObject(obj, bpy.context.evaluated_depsgraph_get())
+    thick = np.full(len(co), full)
+    for i, (p, n) in enumerate(zip(co, nrm)):
+        d = -Vector(n)
+        hit = tree.ray_cast(Vector(p) + d * (1e-4 * size), d, full)
+        if hit[0] is not None:
+            thick[i] = hit[3]
+    grow = 0.5 * (full - thick)
+    e = np.empty(len(me.edges) * 2, np.int32)
+    me.edges.foreach_get('vertices', e)
+    i, j = e.reshape(-1, 2).T
+    deg = np.maximum(np.bincount(i, minlength=len(co)) + np.bincount(j, minlength=len(co)), 1)
+    if JOB.get('face'):  # the head gets its detail from warp_face, and flat pieces on it must stay flat
+        (x, y, z), radius = JOB['face']
+        away = np.clip((np.linalg.norm(co - [x, -z, y], axis=1) / radius - 1.3) / 0.3, 0, 1)
+        grow *= np.maximum(away, np.clip((y - 0.55 * radius - co[:, 2]) / (0.2 * radius), 0, 1))  # or below the chin
+    for _ in range(16):
+        grow = 0.5 * grow + 0.5 * (np.bincount(i, grow[j], len(co)) + np.bincount(j, grow[i], len(co))) / deg
+    set_coords(obj, co + nrm * grow[:, None])
+
+
+class Unwarp:
+    """Remembers where a warped surface came from and takes a mesh made on it back to the original."""
+
+    def __init__(self, warped, original):
+        from mathutils.bvhtree import BVHTree
+        self.v, self.f, self.o = *tri_arrays(warped), original
+        self.v = self.v.astype(np.float64)
+        t = self.v[self.f]
+        n = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
+        self.n = n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-20)
+        self.tree = BVHTree.FromPolygons(self.v.tolist(), self.f.tolist())
+        self.reach = 0.01 * float(np.ptp(self.v, axis=0).max())
+
+    def original(self, tri, at):
+        """Points ``at`` on triangles ``tri`` of the warped surface, on the original one."""
+        a, b, c = (self.v[self.f[tri, k]] for k in range(3))
+        n = np.cross(b - a, c - a)
+        nn = np.maximum((n * n).sum(1), 1e-30)
+        w1 = np.clip((np.cross(at - a, c - a) * n).sum(1) / nn, 0, 1)
+        w2 = np.clip((np.cross(b - a, at - a) * n).sum(1) / nn, 0, 1)
+        w = np.stack([1 - w1 - w2, w1, w2], 1)
+        return (self.o[self.f[tri]] * w[..., None]).sum(1)
+
+    def __call__(self, obj):
+        me = obj.data
+        co = coords(obj)
+        nrm = np.empty(len(co) * 3, np.float32)
+        me.vertices.foreach_get('normal', nrm)
+        nrm = nrm.reshape(-1, 3)
+        owner, tri, at, dist = [], [], [], []
+        for i, p in enumerate(co):
+            near = self.tree.find_nearest_range(p, self.reach) or [self.tree.find_nearest(p)]
+            near = [h for h in near if self.n[h[2]] @ nrm[i] > 0.2] or near
+            for h in near:
+                owner.append(i), tri.append(h[2]), at.append(h[0]), dist.append(h[3])
+        owner, dist = np.array(owner), np.array(dist)
+        place = self.original(np.array(tri), np.array(at, np.float64))
+        order = np.lexsort((dist, owner))
+        owner, dist, place, at = owner[order], dist[order], place[order], np.array(at, np.float64)[order]
+        # One candidate per layer of surface. Points of the same layer are as far apart as they were; were they
+        # all on offer, vertices would slide along it and bunch up.
+        start = np.searchsorted(owner, np.arange(len(co) + 1))
+        keep = np.zeros(len(owner), bool)
+        for k in range(len(co)):
+            mine = []
+            for h in range(start[k], start[k + 1]):
+                if all(np.linalg.norm(place[h] - place[g]) > 1.5 * np.linalg.norm(at[h] - at[g]) + 0.15 * self.reach
+                       for g in mine):
+                    mine.append(h)
+            keep[mine] = True
+        owner, dist, place = owner[keep], dist[keep], place[keep]
+        start = np.searchsorted(owner, np.arange(len(co) + 1))
+        out = place[start[:-1]].copy()
+
+        # Puffed-up strands run into each other, so the nearest surface can belong to the strand next door.
+        # That shows as edges longer than they were: such a vertex goes where its neighbours are.
+        e = np.empty(len(me.edges) * 2, np.int32)
+        me.edges.foreach_get('vertices', e)
+        i, j = e.reshape(-1, 2).T
+        was = np.linalg.norm(co[i] - co[j], axis=1)
+        around = [[] for _ in co]
+        for a, b in zip(i, j):
+            around[a].append(b), around[b].append(a)
+        for _ in range(12):
+            far = np.linalg.norm(out[i] - out[j], axis=1) > 1.3 * was + 0.02 * self.reach
+            moved = 0
+            for k in np.unique(np.r_[i[far], j[far]]):
+                c = place[start[k]:start[k + 1]]
+                gap = np.linalg.norm(c[:, None] - out[around[k]][None], axis=2)
+                best = c[(np.median(gap, 1) + 0.3 * gap.mean(1) + 0.3 * dist[start[k]:start[k + 1]]).argmin()]
+                moved += not np.allclose(best, out[k])
+                out[k] = best
+            if not moved:
+                break
+        far = np.linalg.norm(out[i] - out[j], axis=1) > 1.3 * was + 0.02 * self.reach
+        REPORT['remap_stretched_edges'] = int(far.sum())
+        set_coords(obj, out)
+
+
+def lost_surface(high, low, size):
+    """Percentage of the high mesh's area with no matching surface of the low mesh nearby."""
+    from mathutils.bvhtree import BVHTree
+    v, f = tri_arrays(low)
+    v = v.astype(np.float64)
+    n = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
+    tree = BVHTree.FromPolygons(v.tolist(), f.tolist())
+    hv, hf = tri_arrays(high)
+    t = hv.astype(np.float64)[hf]
+    hn = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
+    area = np.linalg.norm(hn, axis=1)
+    pick = np.random.default_rng(0).choice(len(hf), 20000, p=area / area.sum())
+    lost = sum(not any(n[h[2]] @ hn[k] > 0 for h in tree.find_nearest_range(t[k].mean(0), 0.004 * size))
+               for k in pick)
+    return round(100 * lost / len(pick), 2)
+
+
 def quad_remesh(high, size):
     """QuadriFlow on the welded mesh; if it is not a clean manifold, on voxel-repaired copies of it."""
     import mathutils
@@ -156,16 +294,20 @@ def quad_remesh(high, size):
             activate(low)
             low.data.remesh_voxel_size = size / res
             bpy.ops.object.voxel_remesh()
+        edit_mesh(low, fix_normals)
+        original = coords(low)
+        if JOB.get('thicken', True):
+            thicken(low, size)
         low.data.transform(mathutils.Matrix.Scale(QF_SCALE, 4))
         warp_face(low, True, QF_SCALE)
-        edit_mesh(low, fix_normals)
+        back = Unwarp(low, original * QF_SCALE)
         try:
             done = 'FINISHED' in bpy.ops.object.quadriflow_remesh(
                 mode='FACES', target_faces=JOB['target_quads'], seed=0, use_mesh_symmetry=False)
         except RuntimeError:
             done = False
         if done and len(low.data.polygons) > 0.3 * JOB['target_quads']:
-            warp_face(low, False, QF_SCALE)
+            back(low)
             low.data.transform(mathutils.Matrix.Scale(1 / QF_SCALE, 4))
             drop_new_crumbs(low, len(shells(high)))
             edit_mesh(low, close_holes, fix_normals)
@@ -216,6 +358,7 @@ def stage_retopo():
     low = quad_remesh(high, size)
     smooth(low)
     REPORT['low'] = topology(low)
+    REPORT['lost_surface_pct'] = lost_surface(high, low, size)
 
     v, f = tri_arrays(low)
     owner = np.array([t.polygon_index for t in low.data.loop_triangles])
@@ -303,7 +446,16 @@ def apply_cut(low, cut):
     caps = bmesh.ops.triangulate(bm, faces=[f for f in bm.faces if len(f.verts) > 4])['faces']
     # A cap that spans from one shoulder to the other would show as a flat shard: better a hidden gap.
     span = 0.06 * max(low.dimensions)
-    wide = [f for f in caps if max(e.calc_length() for e in f.edges) > span]
+    # The same goes for one that leaves the solid the cut went through.
+    from mathutils.bvhtree import BVHTree
+    solid = BVHTree.FromObject(bpy.data.objects['high'], bpy.context.evaluated_depsgraph_get())
+
+    def sticks_out(p):
+        at, n, _, d = solid.find_nearest(p)
+        return d > 0.02 * span and (p - at).dot(n) > 0
+    wide = [f for f in caps if max(e.calc_length() for e in f.edges) > span
+            or any(sticks_out(p) for p in [f.calc_center_median()] + [(a.co + b.co) / 2 for a, b in
+                                                                      (e.verts for e in f.edges)])]
     REPORT['caps_dropped'] = len(wide)
     bmesh.ops.delete(bm, geom=wide, context='FACES_ONLY')
     bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
@@ -312,6 +464,90 @@ def apply_cut(low, cut):
     low.data = me
     smooth(low)
     REPORT['low'] = topology(low)
+
+
+def split_uv_overlaps(low, res):
+    """Strands lying on each other share a root, so a projected island can fold over itself and the strands
+    then overwrite each other's texture. Give every layer an island of its own. Returns the faces moved."""
+    from collections import deque
+    me = low.data
+    uv = np.empty(2 * len(me.loops), np.float32)
+    me.uv_layers.active.data.foreach_get('uv', uv)
+    uv = uv.reshape(-1, 2).astype(np.float64)
+    polys = [np.array(p.loop_indices) for p in me.polygons]
+    vert = np.empty(len(me.loops), np.int32)
+    me.loops.foreach_get('vertex_index', vert)
+    key = [tuple(k) for k in np.c_[vert, np.round(uv * res * 16).astype(np.int64)].tolist()]
+    edges = {}
+    for i, ls in enumerate(polys):
+        for a, b in zip(ls, np.roll(ls, -1)):
+            edges.setdefault(tuple(sorted((key[a], key[b]))), []).append(i)
+    near = [[] for _ in polys]
+    for e in edges.values():
+        for a in e:
+            near[a] += [b for b in e if b != a]
+
+    def cells(ls):
+        """Pixels whose centre lies inside the face, a little in from its border."""
+        q = uv[ls] * res
+        q = q.mean(0) + 0.9 * (q - q.mean(0))
+        lo, hi = np.floor(q.min(0)).astype(int), np.ceil(q.max(0)).astype(int)
+        gx, gy = np.meshgrid(np.arange(lo[0], hi[0]) + 0.5, np.arange(lo[1], hi[1]) + 0.5)
+        out = np.zeros(gx.shape, bool)
+        for a, b in zip(q, np.roll(q, -1, 0)):
+            cross = (a[1] > gy) != (b[1] > gy)
+            with np.errstate(divide='ignore', invalid='ignore'):
+                out ^= cross & (gx < (b[0] - a[0]) * (gy - a[1]) / (b[1] - a[1]) + a[0])
+        return gx[out].astype(int), gy[out].astype(int)
+
+    size = np.array([np.ptp(uv[ls], axis=0).prod() for ls in polys])
+    chart = np.full(len(polys), -1)
+    owner = np.full((res + 1, res + 1), -1, np.int32)
+    count = 0
+    for seed in np.argsort(-size):
+        if chart[seed] >= 0:
+            continue
+        chart[seed] = count
+        queue, refused = deque([seed]), set()
+        while queue:
+            i = queue.popleft()
+            gx, gy = cells(polys[i])
+            if len(gx) and i != seed and (owner[gy, gx] == count).sum() > max(1, 0.01 * len(gx)):
+                chart[i] = -1
+                refused.add(i)
+                continue
+            owner[gy, gx] = count
+            for j in near[i]:
+                if chart[j] < 0 and j not in refused:
+                    chart[j] = count
+                    queue.append(j)
+        count += 1
+    # which charts came out of one island?
+    root = list(range(count))
+
+    def find(a):
+        while root[a] != a:
+            root[a] = a = root[root[a]]
+        return a
+    for e in edges.values():
+        for a, b in zip(e, e[1:]):
+            root[find(chart[a])] = find(chart[b])
+    layer, seen = np.zeros(count, int), {}
+    for c in range(count):  # the first chart of an island stays where it is, the others move to tiles of their own
+        layer[c] = seen.get(find(c), 0)
+        seen[find(c)] = layer[c] + 1
+    if not layer.any():
+        return 0
+    for i, ls in enumerate(polys):
+        uv[ls, 0] += 2 * layer[chart[i]]
+    me.uv_layers.active.data.foreach_set('uv', uv.astype(np.float32).ravel())
+    me.update()
+
+    def pack():
+        bpy.ops.uv.select_all(action='SELECT')
+        bpy.ops.uv.pack_islands(rotate=True, margin_method='FRACTION', margin=4.0 / res)
+    edit_mesh(low, pack)
+    return int((layer[chart] > 0).sum())
 
 
 def unwrap(low):
@@ -325,6 +561,7 @@ def unwrap(low):
                                                     island_margin=4.0 / JOB['texture_size']))
     low.data.vertices.foreach_set('co', rest)
     low.data.update()
+    REPORT['uv_overlap_faces_split'] = split_uv_overlaps(low, JOB['texture_size'])
 
 
 def stage_bake():
@@ -378,7 +615,7 @@ def stage_bake():
     mat.node_tree.nodes.active = node
     activate(low, high)
 
-    def bake(name, kind, samples, colorspace, socket=None, default=0.0):
+    def bake(name, kind, samples, colorspace, socket=None, default=0.0, cage=None):
         img = bpy.data.images.new(name, res, res, alpha=False)
         img.colorspace_settings.name = colorspace
         node.image = img
@@ -386,15 +623,32 @@ def stage_bake():
             route_to_emission(high, socket, default)
         sc.cycles.samples = samples
         bpy.ops.object.bake(type=kind, use_selected_to_active=True, use_cage=False,
-                            cage_extrusion=size * JOB['cage'], max_ray_distance=size * JOB['cage'] * 2,
-                            margin=max(4, res // 256), use_clear=True, normal_space='TANGENT')
-        img.filepath_raw, img.file_format = path(f'{name}.png'), 'PNG'
-        img.save()
+                            cage_extrusion=size * cage, max_ray_distance=size * cage * 2,
+                            margin=max(4, res // 256) if cage == JOB['cage'] else 0, use_clear=True,
+                            normal_space='TANGENT')
+        px = np.empty(res * res * 4, np.float32)
+        img.pixels.foreach_get(px)
+        return img, px.reshape(-1, 4)
 
-    bake('basecolor', 'EMIT', 1, 'sRGB', 'Base Color', (0.8, 0.8, 0.8, 1))
-    bake('roughness', 'EMIT', 1, 'Non-Color', 'Roughness', 0.5)
-    bake('metallic', 'EMIT', 1, 'Non-Color', 'Metallic', 0.0)
-    bake('normal', 'NORMAL', 1, 'Non-Color')
+    # Where strands lie on top of each other, rays starting far out hit the one above. So look close to the
+    # surface first and only go further out where nothing was found.
+    maps = (('basecolor', 'EMIT', 1, 'sRGB', 'Base Color', (0.8, 0.8, 0.8, 1)),
+            ('roughness', 'EMIT', 1, 'Non-Color', 'Roughness', 0.5),
+            ('metallic', 'EMIT', 1, 'Non-Color', 'Metallic', 0.0),
+            ('normal', 'NORMAL', 1, 'Non-Color'))
+    done = {}
+    for cage in (0.2 * JOB['cage'], JOB['cage']):
+        found = {m[0]: bake(*m, cage=cage) for m in maps}
+        if done:
+            miss = ~np.any([done[n][1][:, :3].any(1) for n in ('basecolor', 'roughness', 'metallic')], axis=0)
+            for n in done:
+                done[n][1][miss] = found[n][1][miss]
+        else:
+            done = found
+    for n, (img, px) in done.items():
+        img.pixels.foreach_set(px.ravel())
+        img.filepath_raw, img.file_format = path(f'{n}.png'), 'PNG'
+        img.save()
     high.hide_render = True          # AO of the low mesh itself, so nothing is self-shadowed by the cage
     activate(low)
     img = bpy.data.images.new('ao', res, res, alpha=False)
