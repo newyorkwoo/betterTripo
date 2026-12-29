@@ -47,7 +47,7 @@ def _crop_to_alpha(pil_image: Image.Image) -> np.ndarray:
     return rgba[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
 
 
-def _render_front_zbuffer(verts: np.ndarray, faces: np.ndarray, res: int = 1024):
+def _render_front_zbuffer(verts: np.ndarray, faces: np.ndarray, res: int = 1024, weight: np.ndarray = None):
     import custom_rasterizer as cr
 
     xmin, xmax = float(verts[:, 0].min()), float(verts[:, 0].max())
@@ -65,7 +65,11 @@ def _render_front_zbuffer(verts: np.ndarray, faces: np.ndarray, res: int = 1024)
     z_col = torch.from_numpy(verts[:, 2:3].astype(np.float32)).unsqueeze(0)
     z_img = cr.interpolate(z_col, findices, bary, tri_t)[0, :, :, 0].numpy()
     f_img = findices.numpy()
-    return z_img[::-1], f_img[::-1], (xmin, xmax, ymin, ymax)
+    if weight is None:
+        return z_img[::-1], f_img[::-1], (xmin, xmax, ymin, ymax)
+    w_img = cr.interpolate(torch.from_numpy(weight.astype(np.float32)[:, None]).unsqueeze(0), findices, bary,
+                           tri_t)[0, :, :, 0].numpy()
+    return w_img[::-1]
 
 
 def _upscale_and_sharpen_rgba(rgba: np.ndarray, max_dim: int = 2048, sharpen_amount: float = 0.55) -> np.ndarray:
@@ -73,6 +77,19 @@ def _upscale_and_sharpen_rgba(rgba: np.ndarray, max_dim: int = 2048, sharpen_amo
     import cv2
 
     oh, ow = rgba.shape[:2]
+    if max(oh, ow) <= 1600:  # small drawings: redraw the lines sharply instead of blowing up the pixels
+        from .line_art_upscale import upscale
+        hole = (rgba[:, :, 3] < 128).astype(np.uint8)
+        flat = rgba[:, :, :3]
+        if hole.any() and not hole.all():  # no dark halo from the colour behind the cut-out
+            lab = cv2.distanceTransformWithLabels(hole, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)[1]
+            colour = np.zeros((lab.max() + 1, 3), np.uint8)
+            colour[lab[hole == 0]] = flat[hole == 0]
+            flat = colour[lab]
+        big = upscale(flat)
+        if big is not None:
+            alpha = cv2.resize(rgba[:, :, 3], (4 * ow, 4 * oh), interpolation=cv2.INTER_CUBIC)
+            return np.dstack([big, alpha])
     scale = min(2.0, float(max_dim) / max(oh, ow, 1))
     if scale > 1.05:
         nw, nh = max(4, int(round(ow * scale))), max(4, int(round(oh * scale)))
@@ -130,13 +147,14 @@ def project_views_onto_mesh(mesh, views, strength: float = 1.0):
     for view in ('left', 'right', 'back', 'front'):
         if views.get(view) is not None:
             mesh = project_front_image_onto_mesh(mesh, views[view], strength=strength, view=view,
-                                                 covered=covered)
+                                                 covered=covered, spare_face=view in ('left', 'right')
+                                                 and views.get('front') is not None)
     if covered is not None and strength >= 1 and views.get('front') is not None and views.get('back') is not None:
         from ...surface_inpaint import surface_inpaint
         faces = np.asarray(mesh.faces)
         out = surface_inpaint(np.asarray(_extract_texture(mesh), np.float32) / 255, (covered > 0.95).astype(np.float32),
                               np.asarray(mesh.vertices, np.float32), faces, np.asarray(mesh.visual.uv), faces, keep_seen=True,
-                              skip_rim=3)
+                              skip_rim=3, colours=8)
         _set_texture(mesh, Image.fromarray(np.round(out * 255).astype(np.uint8)))
     return mesh
 
@@ -200,11 +218,13 @@ def project_front_image_onto_mesh(
     sharpen: float = 0.55,
     view: str = 'front',
     covered: np.ndarray = None,
+    spare_face: bool = False,
 ):
     """Project ``image`` orthogonally onto the UV texels of ``mesh`` that face the given view.
 
     ``view`` is front, back, left or right as in the multi-view input: 'left' shows the
     character's own left side, so the face points to the left edge of the picture.
+    ``spare_face`` keeps a side picture off the face, where its eye would land next to the one drawn in front.
     ``covered`` (height x width) collects how much of every texel is artwork.
 
     Uses Lanczos upscaling, gentle unsharp masking, and true bilinear sampling so
@@ -262,7 +282,50 @@ def project_front_image_onto_mesh(
         vis_v = verts[:, 2] >= far[zy_v, zx_v] - z_tol
 
         w_v = _vertex_weights(verts, faces, vnorms[:, 2], vis_v, normal_min, normal_full)
-        front_idx = np.where(w_v[faces].max(1) > 0)[0]
+        if view == 'front':
+            # The modelled fringe rarely ends exactly where it is drawn. Let the drawing of the face run on
+            # across that small step, or the eyes get a scratch of hair colour.
+            from ...face_focus import face_region
+            region = face_region(verts, faces)
+            if region is not None:
+                (cx, cy, _), rad = region
+                off = np.abs(np.stack([verts[:, 0] - cx, verts[:, 1] - cy - 0.1 * rad], 1)) / (rad * np.array([0.62, 0.55]))
+                inside = np.clip((1 - off.max(1)) / 0.12, 0, 1)
+                shallow = verts[:, 2] >= far[zy_v, zx_v] - 0.35 * rad
+                w_v = np.maximum(w_v, inside * (shallow & (vnorms[:, 2] > -0.7)))
+                # Side pictures never line up exactly with the front around the ears: let the front reach
+                # further round the head before they take over.
+                around = np.clip((1.5 - np.linalg.norm(verts - region[0], axis=1) / rad) / 0.3, 0, 1)
+                w_v = np.maximum(w_v, around * vis_v * np.clip((vnorms[:, 2] - 0.3) / 0.2, 0, 1))
+        if spare_face:
+            from ...face_focus import face_region
+            own = np.asarray(mesh.vertices, dtype=np.float32)
+            region = face_region(own, faces)
+            if region is not None:
+                c, rad = region
+                head = np.clip((1.5 - np.linalg.norm(own - c, axis=1) / rad) / 0.2, 0, 1)
+                ahead = np.maximum(np.clip((own[:, 2] - c[2] + 0.75 * rad) / (0.15 * rad), 0, 1),
+                                   np.clip((np.asarray(mesh.vertex_normals)[:, 2] - 0.15) / 0.2, 0, 1))
+                w_v = w_v * (1 - head * ahead)
+        # Hairline gaps in the picture (the fold behind the fringe, across an eye) show the old texture as
+        # dark scratches. Whatever surface is visible there takes the artwork, however steep it is.
+        g_res = max(z_res, 3072)
+        g_far, g_face, _ = _render_front_zbuffer(verts, faces, g_res)
+        art = _render_front_zbuffer(verts, faces, g_res, w_v) * (g_face > 0)
+        solid = (art > 0.45).astype(np.uint8)
+        k = 2 * int(round(0.004 * g_res)) + 1
+        gap = (cv2.morphologyEx(solid, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))) > 0
+               ) & (solid == 0) & (g_face > 0)
+        gap_faces = np.unique(g_face[gap]) - 1
+        gap = cv2.dilate(gap.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        g_far = np.where(g_face > 0, g_far, np.float32(1e9))
+        gx_v, gy_v = (nx_v * 0.5 + 0.5) * (g_res - 1), (0.5 - ny_v * 0.5) * (g_res - 1)
+        in_gap = np.zeros(len(faces), bool)
+        in_gap[gap_faces] = True
+        tri = verts[faces]  # a side seen exactly edge-on, or the far side, is not a gap
+        out_n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        in_gap &= out_n[:, 2] > 0.03 * np.linalg.norm(out_n, axis=1)
+        front_idx = np.where((w_v[faces].max(1) > 0) | in_gap)[0]
 
         orig_rgb = orig_rgba[:, :, :3].astype(np.float32)
         orig_a = orig_rgba[:, :, 3].astype(np.float32) / 255.0
@@ -296,6 +359,11 @@ def project_front_image_onto_mesh(
                 continue
 
             w_front = np.clip(w0 * w_v[i0] + w1 * w_v[i1] + w2 * w_v[i2], 0.0, 1.0)
+            if in_gap[fi]:
+                gx = np.clip(w0 * gx_v[i0] + w1 * gx_v[i1] + w2 * gx_v[i2], 0, g_res - 1).astype(np.int32)
+                gy = np.clip(w0 * gy_v[i0] + w1 * gy_v[i1] + w2 * gy_v[i2], 0, g_res - 1).astype(np.int32)
+                gz = w0 * verts[i0, 2] + w1 * verts[i1, 2] + w2 * verts[i2, 2]
+                w_front = np.where(gap[gy, gx] & (gz >= g_far[gy, gx] - z_tol), 1.0, w_front)
             fx = (w0 * u_img_v[i0] + w1 * u_img_v[i1] + w2 * u_img_v[i2]) * (ow - 1)
             fy = (w0 * v_img_v[i0] + w1 * v_img_v[i1] + w2 * v_img_v[i2]) * (oh - 1)
             wt = w_front * _bilinear_sample(orig_a, fx, fy)

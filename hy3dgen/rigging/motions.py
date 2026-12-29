@@ -69,6 +69,15 @@ def roll_pose(t):
 CLIPS = {'run': (run_pose, 0.7, True), 'jump': (jump_pose, 1.5, False), 'roll': (roll_pose, 1.5, False)}
 
 
+GRIP = {'run': 38, 'jump': 18, 'roll': 30}  # bend of each joint of a mitten hand, degrees
+
+
+def _about(axis, a):
+    x, y, z = axis
+    K = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
+    return np.eye(3) + np.sin(a) * K + (1 - np.cos(a)) * K @ K
+
+
 def _euler(deg):
     x, y, z = np.radians(deg)
     cx, sx, cy, sy, cz, sz = np.cos(x), np.sin(x), np.cos(y), np.sin(y), np.cos(z), np.sin(z)
@@ -136,6 +145,16 @@ def solve_clips(V, F, idx, w, positions, parents, canonical_names, clips=tuple(C
             for name, deg in pose.items():
                 if name in names:
                     R[f, names.index(name)] = turn @ _euler(deg) @ turn
+            for side in 'LR':  # joined fingers close towards the thumb: a loose fist, tighter when tucked
+                ids = [names.index(f'{side}_{k}') for k in ('Middle_1', 'Middle_2', 'Thumb_1')
+                       if f'{side}_{k}' in names]
+                if len(ids) < 3 or f'{side}_Ring_1' in names:
+                    continue
+                along = positions[ids[1]] - positions[ids[0]]
+                axis = np.cross(along, positions[ids[2]] - positions[ids[0]])
+                axis /= max(np.linalg.norm(axis), 1e-9)
+                for j in ids[:2]:
+                    R[f, j] = _about(axis, np.radians(GRIP[clip]) * (np.sin(np.pi * f / (n - 1)) ** 0.5 if not loop else 1))
             if spin:
                 R[f, root] = turn @ _euler((spin, 0, 0)) @ turn @ R[f, root]
             P = skin(V, idx, w, positions, parents, R[f], np.zeros(3))

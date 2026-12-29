@@ -322,7 +322,8 @@ class Hunyuan3DPaintPipeline:
 
         images_prompt = [self.models['delight_model'](image_prompt) for image_prompt in images_prompt]
 
-        mesh = mesh_uv_wrap(mesh, texture_size=self.config.texture_size, padding=self.config.uv_padding)
+        mesh = mesh_uv_wrap(mesh, texture_size=self.config.texture_size, padding=self.config.uv_padding,
+                            face_detail=1.5)
 
         self.render.load_mesh(mesh)
 

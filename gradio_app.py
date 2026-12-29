@@ -1108,7 +1108,7 @@ def build_app():
                                 label='貼圖前保留原始面數（不減面）',
                             )
                             decimate_before_tex_faces = gr.Number(
-                                value=40000, precision=0, minimum=1000,
+                                value=100000 if args.detail == 'high' else 40000, precision=0, minimum=1000,
                                 label='貼圖前面數上限',
                                 info='關閉上方選項時生效',
                                 min_width=100,
@@ -1172,10 +1172,11 @@ def build_app():
                             file_types=['.glb', '.obj', '.ply', '.stl'],
                         )
                         with gr.Row():
-                            prod_quads = gr.Slider(minimum=8000, maximum=50000, step=1000, value=10000,
+                            prod_quads = gr.Slider(minimum=8000, maximum=50000, step=1000,
+                                                   value=20000 if args.detail == 'high' else 10000,
                                                    label='四邊面數量', min_width=100)
-                            prod_tex = gr.Dropdown(label='烘焙貼圖尺寸', choices=[1024, 2048, 4096], value=2048,
-                                                   min_width=100)
+                            prod_tex = gr.Dropdown(label='烘焙貼圖尺寸', choices=[1024, 2048, 4096],
+                                                   value=4096 if args.detail == 'high' else 2048, min_width=100)
                         prod_formats = gr.CheckboxGroup(
                             label='輸出格式', choices=[(f.upper(), f) for f in PRODUCTION_FORMATS],
                             value=list(PRODUCTION_FORMATS),
@@ -1602,7 +1603,15 @@ if __name__ == '__main__':
     parser.add_argument('--no_zero_decimation', dest='zero_decimation', action='store_false',
                         help='reduce to face cap before texturing (faster texturing)')
     parser.add_argument('--rig_device', type=str, default=None, help='device for skinning/validation (auto)')
+    parser.add_argument('--detail', choices=['normal', 'high'], default='normal',
+                        help='high: finer shape (octree 512), more triangles and texture, e.g. for characters with '
+                             'faces. Several minutes slower')
     args = parser.parse_args()
+    if args.detail == 'high':
+        args.target_faces = max(args.target_faces, 600_000)
+        args.max_octree_resolution = min(args.max_octree_resolution, 512)
+        args.texture_size = max(args.texture_size, 4096)
+        args.zero_decimation = False  # painted at the face count below instead
 
     SAVE_DIR = args.cache_path
     os.makedirs(SAVE_DIR, exist_ok=True)
@@ -1691,7 +1700,7 @@ if __name__ == '__main__':
     floater_remove_worker = FloaterRemover()
     degenerate_face_remove_worker = DegenerateFaceRemover()
     face_reduce_worker = FaceReducer()
-    high_poly_worker = HighPolyDecoder(i23d_worker, max_octree_resolution=args.max_octree_resolution)
+    high_poly_worker = HighPolyDecoder(i23d_worker, max_octree_resolution=args.max_octree_resolution, dense_limit=256)
     rig_worker = AutoRigger(device=args.rig_device, separate_contacts=True)
 
     # https://discuss.huggingface.co/t/how-to-serve-an-html-file/33921/2

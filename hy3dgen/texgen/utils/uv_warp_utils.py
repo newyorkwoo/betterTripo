@@ -16,12 +16,13 @@ import trimesh
 import xatlas
 
 
-def mesh_uv_wrap(mesh, texture_size=None, padding=None):
+def mesh_uv_wrap(mesh, texture_size=None, padding=None, face_detail=0.0):
     """UV-unwrap with xatlas.
 
     When ``texture_size`` is given the charts are packed for that atlas resolution
     (e.g. 8192 for 8K) with a gutter of ``padding`` texels, so texels are not wasted
     and neighbouring charts do not bleed into each other after mip-mapping.
+    ``face_detail`` > 0 gives a character's face up to (1 + face_detail) times the texel density.
     """
     if isinstance(mesh, trimesh.Scene):
         mesh = mesh.dump(concatenate=True)
@@ -29,11 +30,18 @@ def mesh_uv_wrap(mesh, texture_size=None, padding=None):
     if len(mesh.faces) > 500000000:
         raise ValueError("The mesh has more than 500,000,000 faces, which is not supported.")
 
+    shape = mesh.vertices
+    if face_detail > 0:
+        from ...face_focus import face_region, focus
+        region = face_region(mesh.vertices, mesh.faces)
+        if region is not None:
+            shape = focus(mesh.vertices, region, face_detail)
+
     if texture_size is None:
-        vmapping, indices, uvs = xatlas.parametrize(mesh.vertices, mesh.faces)
+        vmapping, indices, uvs = xatlas.parametrize(shape, mesh.faces)
     else:
         atlas = xatlas.Atlas()
-        atlas.add_mesh(mesh.vertices, mesh.faces)
+        atlas.add_mesh(shape, mesh.faces)
         chart_options = xatlas.ChartOptions()
         pack_options = xatlas.PackOptions()
         pack_options.resolution = int(texture_size)

@@ -128,6 +128,21 @@ def drop_new_crumbs(low, source_shells):
     REPORT['crumbs_removed'] = sum(1 for g in pieces[source_shells:] if g[0] in crumbs)
 
 
+def warp_face(obj, grow, scale=1.0, gain=1.0):
+    """Enlarge the face (or undo it), so that steps sharing detail out by area spend more on it."""
+    if not JOB.get('face'):
+        return
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+    import face_focus
+    (x, y, z), radius = JOB['face']
+    region = np.array([x, -z, y]) * scale, radius * scale
+    co = np.empty(len(obj.data.vertices) * 3, np.float32)
+    obj.data.vertices.foreach_get('co', co)
+    co = (face_focus.focus if grow else face_focus.unfocus)(co.reshape(-1, 3), region, gain)
+    obj.data.vertices.foreach_set('co', co.astype(np.float32).ravel())
+    obj.data.update()
+
+
 def quad_remesh(high, size):
     """QuadriFlow on the welded mesh; if it is not a clean manifold, on voxel-repaired copies of it."""
     import mathutils
@@ -142,6 +157,7 @@ def quad_remesh(high, size):
             low.data.remesh_voxel_size = size / res
             bpy.ops.object.voxel_remesh()
         low.data.transform(mathutils.Matrix.Scale(QF_SCALE, 4))
+        warp_face(low, True, QF_SCALE)
         edit_mesh(low, fix_normals)
         try:
             done = 'FINISHED' in bpy.ops.object.quadriflow_remesh(
@@ -149,6 +165,7 @@ def quad_remesh(high, size):
         except RuntimeError:
             done = False
         if done and len(low.data.polygons) > 0.3 * JOB['target_quads']:
+            warp_face(low, False, QF_SCALE)
             low.data.transform(mathutils.Matrix.Scale(1 / QF_SCALE, 4))
             drop_new_crumbs(low, len(shells(high)))
             edit_mesh(low, close_holes, fix_normals)
@@ -283,7 +300,12 @@ def apply_cut(low, cut):
     bm = bmesh.new()  # close what the cut opened: one cap on the hair or arm, one on the body
     bm.from_mesh(me)
     bmesh.ops.holes_fill(bm, edges=[e for e in bm.edges if e.is_boundary], sides=0)
-    bmesh.ops.triangulate(bm, faces=[f for f in bm.faces if len(f.verts) > 4])
+    caps = bmesh.ops.triangulate(bm, faces=[f for f in bm.faces if len(f.verts) > 4])['faces']
+    # A cap that spans from one shoulder to the other would show as a flat shard: better a hidden gap.
+    span = 0.06 * max(low.dimensions)
+    wide = [f for f in caps if max(e.calc_length() for e in f.edges) > span]
+    REPORT['caps_dropped'] = len(wide)
+    bmesh.ops.delete(bm, geom=wide, context='FACES_ONLY')
     bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
     bm.to_mesh(me)
     bm.free()
@@ -296,8 +318,13 @@ def unwrap(low):
     while low.data.uv_layers:
         low.data.uv_layers.remove(low.data.uv_layers[0])
     low.data.uv_layers.new(name='UVMap')
+    rest = np.empty(len(low.data.vertices) * 3, np.float32)
+    low.data.vertices.foreach_get('co', rest)
+    warp_face(low, True, gain=1.5)
     edit_mesh(low, lambda: bpy.ops.uv.smart_project(angle_limit=math.radians(66),
                                                     island_margin=4.0 / JOB['texture_size']))
+    low.data.vertices.foreach_set('co', rest)
+    low.data.update()
 
 
 def stage_bake():

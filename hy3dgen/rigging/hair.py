@@ -152,6 +152,8 @@ def build(V, F, idx, w, names, parents, positions, hair, forward=1.0):
         own = cw > 0.35
         if own.sum() < 12 or np.percentile(s[own], 95) < 0.06 * H:
             W[:, head] += cw
+            if label.startswith('Front'):  # too short to swing: no cut, it follows head and chest like skin
+                hang = hang & ~(cw > 0)
             continue
         L = np.percentile(s[own], 97) / BONES
         ids = []
@@ -196,7 +198,7 @@ def build(V, F, idx, w, names, parents, positions, hair, forward=1.0):
     new_idx, new_w = order[:, :4].copy(), soft
     pos = np.array(pos)
     return {'names': names, 'parents': parents, 'positions': pos, 'joint_indices': new_idx[inv],
-            'joint_weights': new_w[inv], 'faces': F[keep], 'cut_faces': int((~keep).sum()), 'chains': np.array(chains), 'hanging': hang[inv]}
+            'joint_weights': new_w[inv], 'faces': F[keep], 'cut_faces': int((~keep).sum()), 'chains': np.array(chains), 'hanging': hang[inv], 'hair': (hang | (h & (v[:, 1] < root_y) & ~ahead))[inv]}
 
 
 # ----------------------------------------------------------------------------- motion
@@ -285,6 +287,17 @@ def simulate(rig, G, T, H, ground, fps=30, loop=False, substeps=4, stiffness=55.
                     cos = np.einsum('ij,ij->i', dr, t)[:, None]
                     side = _unit(dr - cos * t)          # stay inside a cone around the modelled direction
                     dr = np.where(cos < cos_max[j - 1], cos_max[j - 1] * t + sin_max[j - 1] * side, dr)
+                    # hair lying on the floor bends more than hair in the air: raise the direction, keep the length
+                    lift = np.clip((ground + low[:, j - 1] - x[:, j - 1, 1]) / seg[:, j - 1], -1, 1)
+                    flat = dr[:, 1] < lift
+                    if flat.any():
+                        along = dr.copy()
+                        along[:, 1] = 0
+                        weak = np.linalg.norm(along, axis=1) < 1e-3
+                        along[weak] = [0, 0, -1.0]
+                        bent = _unit(along) * np.sqrt(1 - lift ** 2)[:, None]
+                        bent[:, 1] = lift
+                        dr = np.where(flat[:, None], bent, dr)
                     x[:, j] = x[:, j - 1] + dr * seg[:, j - 1, None]
             vel = (x - old) / dt
             sp = np.linalg.norm(vel, axis=2, keepdims=True)
@@ -320,5 +333,5 @@ def clearance(rig, V):
             sel = ww > 0.5
             if sel.any():
                 out[c, j - 1] = np.percentile(_to_segment(V[sel], rig['positions'][ids[j - 1]],
-                                                          rig['positions'][ids[j]])[0], 70)
+                                                          rig['positions'][ids[j]])[0], 90)
     return out

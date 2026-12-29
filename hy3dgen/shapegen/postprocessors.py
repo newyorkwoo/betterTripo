@@ -120,11 +120,21 @@ class FaceReducer:
     def __call__(
         self,
         mesh: Union[pymeshlab.MeshSet, trimesh.Trimesh, Latent2MeshOutput, str],
-        max_facenum: int = 40000
+        max_facenum: int = 40000,
+        face_detail: float = 1.0,
     ) -> Union[pymeshlab.MeshSet, trimesh.Trimesh]:
+        """``face_detail`` > 0 keeps more triangles on the face of a character (see hy3dgen/face_focus.py)."""
+        region = None
+        if face_detail > 0 and isinstance(mesh, trimesh.Trimesh) and len(mesh.faces) > max_facenum:
+            from ..face_focus import face_region, focus, unfocus
+            region = face_region(mesh.vertices, mesh.faces)
+        if region is not None:
+            mesh = trimesh.Trimesh(focus(mesh.vertices, region, face_detail), mesh.faces, process=False)
         ms = import_mesh(mesh)
         ms = reduce_face(ms, max_facenum=max_facenum)
         mesh = export_mesh(mesh, ms)
+        if region is not None:
+            mesh = trimesh.Trimesh(unfocus(mesh.vertices, region, face_detail), mesh.faces, process=False)
         return mesh
 
 

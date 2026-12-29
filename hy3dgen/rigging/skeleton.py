@@ -210,6 +210,82 @@ def _trace_hanging_arm(V, sgn, lat, dep, c_lat, half_w, sh, y_stop, H, bin_size)
     return line
 
 
+def _surface_samples(V, F, count=300_000):
+    """Evenly spread surface points: vertices are sparse on large quads and would leave holes in a slice."""
+    tri = V[F]
+    n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    cum = np.cumsum(np.linalg.norm(n, axis=1))
+    rng = np.random.default_rng(0)
+    pick = np.searchsorted(cum, (np.arange(count) + rng.random(count)) / count * cum[-1]).clip(0, len(F) - 1)
+    a, b = np.sqrt(rng.random(count)), rng.random(count)
+    t = tri[pick]
+    return (1 - a)[:, None] * t[:, 0] + (a * (1 - b))[:, None] * t[:, 1] + (a * b)[:, None] * t[:, 2]
+
+
+def _sections(S, lat, dep, y, H):
+    """Separate cross-sections at height y: list of (lat min, lat max, dep min, dep max)."""
+    from scipy.ndimage import label
+    s = _slab(S, UP, y, 0.004 * H)
+    if len(s) < 6:
+        return []
+    cell = 0.009 * H
+    q = np.floor((s[:, [lat, dep]] - s[:, [lat, dep]].min(0)) / cell).astype(int)
+    grid = np.zeros(q.max(0) + 1, bool)
+    grid[q[:, 0], q[:, 1]] = True
+    ids = label(grid, np.ones((3, 3)))[0][q[:, 0], q[:, 1]]
+    return [(*(f(s[ids == i, a]) for a in (lat, dep) for f in (np.min, np.max)),) for i in range(1, ids.max() + 1)]
+
+
+def _trace_arm_sections(S, sgn, lat, dep, c_lat, half_w, d_ref, sh, crotch, y_stop, H, step):
+    """Follow a hanging arm from the wrist, where nothing touches it, up and down through its sections.
+
+    Above the height where it meets the chest or the hair it continues in the direction it had below.
+    Returns (centreline from the shoulder down, shoulder) or None.
+    """
+    centre = lambda r: np.array([0.5 * (r[0] + r[1]), 0.5 * (r[2] + r[3])])
+    size = lambda r: max(r[1] - r[0], r[3] - r[2])
+
+    def walk(y, r, way):
+        out = []
+        while y_stop < y + way * step < sh[UP]:
+            y += way * step
+            near = [q for q in _sections(S, lat, dep, y, H) if np.abs(centre(q) - centre(r)).max() < 0.025 * H]
+            if not near:
+                break
+            q = min(near, key=lambda q: np.linalg.norm(centre(q) - centre(r)))
+            if way > 0 and size(q) > 1.35 * size(r) + 0.004 * H:
+                break  # it has met another body part
+            out.append((y, q))
+            r = q
+        return out
+
+    for lift in (0.06, 0.10, 0.15, 0.03):
+        y = crotch + lift * H
+        own = [r for r in _sections(S, lat, dep, y, H) if 0.018 * H < size(r) < 0.14 * H
+               and sgn * (centre(r)[0] - c_lat) > 0.6 * half_w and abs(centre(r)[1] - d_ref) < 0.16 * H]
+        if not own:
+            continue
+        r = max(own, key=size)
+        up, down = walk(y, r, 1), walk(y, r, -1)
+        found = up[::-1] + [(y, r)] + down
+        if len(up) < 8 or len(found) < 16:
+            continue
+        line = np.zeros((len(found), 3))
+        line[:, UP] = [f[0] for f in found]
+        line[:, [lat, dep]] = [centre(f[1]) for f in found]
+        a, b = line[1], line[min(16, len(line) - 1)]  # the last section before the contact is often swollen
+        slope = (a - b) / (a[UP] - b[UP])
+        slope[dep] = 0.0
+        rest = np.arange(a[UP] + step, sh[UP] - 0.03 * H, step)[::-1]
+        top = a + slope * (rest - a[UP])[:, None]
+        new = a + slope * (sh[UP] - a[UP])
+        joint = sh.copy()
+        joint[dep] = new[dep]
+        joint[lat] = np.clip(new[lat], *sorted((sh[lat], a[lat])))
+        return np.vstack([top, line[1:]]), joint
+    return None
+
+
 def _straighten_fused_top(line, sh, lat, dep, H):
     """Repair the part of a traced arm that is fused to the torso.
 
@@ -236,6 +312,88 @@ def _straighten_fused_top(line, sh, lat, dep, H):
     return line, sh
 
 
+def count_fingers(skeleton, V, F):
+    """How many separate pieces each hand falls into beyond the palm (left, right)."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    H = float(skeleton.meta['height'])
+    e = np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]])
+    out = []
+    for side in 'LR':
+        wr, tip = (skeleton.positions[skeleton.index(f'{side}_{n}')] for n in ('Hand', 'Hand_end'))
+        length = max(np.linalg.norm(tip - wr), 1e-9)
+        t = (V - wr) @ (tip - wr) / length
+        side_d = np.linalg.norm(V - wr - t[:, None] * (tip - wr) / length, axis=1)
+        best = 0
+        for level in np.linspace(0.1, 0.9, 17) * length:
+            m = (t > level) & (t < 1.6 * length) & (side_d < 0.07 * H)
+            k = e[m[e].all(1)]
+            lab = connected_components(coo_matrix((np.ones(len(k)), k.T), (len(V), len(V))), directed=False)[1]
+            best = max(best, int((np.bincount(lab[m]) >= 6).sum()) if m.any() else 0)
+        out.append(best)
+    return tuple(out)
+
+
+def add_mitten_fingers(skeleton, V, F):
+    """Two joints for the thumb and two for the fused fingers, for hands whose fingers are one lump.
+
+    The hand is cut across at rising distance from the wrist; where it falls into two pieces, the shorter
+    one is the thumb. Returns the extended skeleton, or None when a hand has no separate thumb.
+    """
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    V, H = np.asarray(V, float), float(skeleton.meta['height'])
+    e = np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]])
+    new = {}
+    for side in 'LR':
+        wr, tip = (skeleton.positions[skeleton.index(f'{side}_{n}')] for n in ('Hand', 'Hand_end'))
+        length = np.linalg.norm(tip - wr)
+        u = (tip - wr) / max(length, 1e-9)
+        t = (V - wr) @ u
+        hand = (t > 0) & (np.linalg.norm(V - wr - t[:, None] * u, axis=1) < 0.07 * H) & (t < 1.6 * length)
+        found = None
+        for level in np.linspace(0.05, 0.9, 35) * length:
+            m = hand & (t > level)
+            k = e[m[e].all(1)]
+            lab = connected_components(coo_matrix((np.ones(len(k)), k.T), (len(V), len(V))), directed=False)[1]
+            size = np.bincount(lab[m]) if m.any() else np.zeros(1)
+            order = np.argsort(-size)
+            wrist_side = order[:2][size[order[:2]] >= 6]
+            if len(wrist_side) == 2:
+                parts = [np.nonzero(m & (lab == c))[0] for c in wrist_side]
+                if min(np.ptp(t[p]) for p in parts) > 0.015 * H:
+                    found = level, sorted(parts, key=lambda p: t[p].max())
+                    break
+        if found is None:
+            return None
+        level, parts = found
+        for name, p in zip(('Thumb', 'Middle'), parts):
+            low = p[t[p] < level + 0.35 * (t[p].max() - level)]
+            top = p[t[p] > t[p].max() - 0.15 * (t[p].max() - level)]
+            if len(low) < 3 or not len(top):
+                return None  # too coarse to tell
+            a, b = 0.5 * (V[low].min(0) + V[low].max(0)), V[top].mean(0)
+            root = a + (a - b) * 0.15
+            new[f'{side}_{name}'] = root, 0.5 * (root + b), b
+    names, parents, ends = list(skeleton.names), list(skeleton.parents), list(skeleton.is_end)
+    pos, segs = list(skeleton.positions), list(skeleton.segments)
+    palms = [names.index(f'{side}_Hand') for side in 'LR']
+    segs = [sg for sg in segs if sg[0] not in palms]  # the palm bone ends where the fingers begin
+    for name, points in new.items():
+        up = names.index(name[:2] + 'Hand')
+        segs.append((up, len(names)))
+        for part, p in zip(('1', '2', 'end'), points):
+            names.append(f'{name}_{part}')
+            parents.append(up)
+            ends.append(part == 'end')
+            pos.append(p)
+            if part != '1':
+                segs.append((up, len(names) - 1))
+            up = len(names) - 1
+    return Skeleton(names, parents, np.array(pos), ends, segs, rig_type=skeleton.rig_type,
+                    meta={**skeleton.meta, 'mitten': True})
+
+
 def _along(polyline, frac):
     seg = np.linalg.norm(np.diff(polyline, axis=0), axis=1)
     cum = np.r_[0, np.cumsum(seg)]
@@ -245,13 +403,17 @@ def _along(polyline, frac):
     return polyline[i] + w * (polyline[i + 1] - polyline[i])
 
 
-def build_humanoid_skeleton(vertices: np.ndarray, include_fingers: bool = True) -> Skeleton:
+def build_humanoid_skeleton(vertices: np.ndarray, include_fingers: bool = True, faces: np.ndarray = None) -> Skeleton:
     """Fit a humanoid skeleton (24 core joints, or 54 with 5-finger hands) to a standing character.
 
     The lateral axis is the horizontal axis with the larger upper-body extent
     (arm span), so the fit works whichever way the character faces.
     """
     V = np.asarray(vertices, dtype=np.float64)
+    S = None
+    if faces is not None and len(faces):  # every slice below then sees a closed outline
+        S = _surface_samples(V, np.asarray(faces))
+        V = np.concatenate([V, S])
     vmin, vmax = V.min(0), V.max(0)
     H = vmax[UP] - vmin[UP]
     y0, y1 = vmin[UP], vmax[UP]
@@ -404,10 +566,23 @@ def build_humanoid_skeleton(vertices: np.ndarray, include_fingers: bool = True) 
     meta['arm_pair_score'] = float(best_score)
 
     meta['arm_mode'] = {}
+    traced = {}
+    if S is not None:
+        traced = {side: _trace_arm_sections(S, sgn, lat, dep, c_lat, half_w, d_ref, shoulders[side], crotch,
+                                            y0 + 0.2 * H, H, bin_size) for side, sgn in (('L', 1.0), ('R', -1.0))}
     for side, ci, sgn in (('L', best[0], 1.0), ('R', best[1], -1.0)):
         sh, tip = shoulders[side], arm_cands[side][ci]
         clav = chest + 0.35 * (sh - chest)
         clav[UP] = y_sh - 0.01 * H
+        good = traced.get(side)
+        if good is not None and np.linalg.norm(good[0][-1] - sh) > 0.25 * H:
+            line, sh = good
+            clav[dep] = 0.65 * chest[dep] + 0.35 * sh[dep]
+            poly = np.vstack([sh[None], line])
+            joints.update({f'{side}_Shoulder': clav, f'{side}_UpperArm': sh, f'{side}_LowerArm': _along(poly, 0.36),
+                           f'{side}_Hand': _along(poly, 0.78), f'{side}_Hand_end': poly[-1]})
+            meta['arm_mode'][side] = 'sections'
+            continue
         line = _trace_hanging_arm(V, sgn, lat, dep, c_lat, half_w, sh, y0 + 0.2 * H, H, bin_size)
         if line is not None and np.linalg.norm(line[-1] - sh) > 0.25 * H:
             # hanging arm: joints on the traced centreline (by arc length from the shoulder)

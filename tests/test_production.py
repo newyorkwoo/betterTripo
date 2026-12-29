@@ -22,6 +22,73 @@ class Tools(unittest.TestCase):
     def setUp(self):
         self.mesh = trimesh.creation.icosphere(subdivisions=5)
 
+    def test_face_focus_is_reversible_and_local(self):
+        from hy3dgen.face_focus import focus, unfocus
+        p = np.random.default_rng(0).normal(size=(500, 3))
+        region = (np.array([0.1, 0.5, 0.2]), 0.3)
+        q = focus(p, region, 1.5)
+        np.testing.assert_allclose(unfocus(q, region, 1.5), p, atol=1e-9)
+        near = region[0] + [[0, 0, 0], [0.01, 0, 0]]
+        self.assertAlmostEqual(np.ptp(focus(near, region, 1.5)[:, 0]), 0.025, places=4)
+        np.testing.assert_allclose(focus([[5., 5, 5]], region, 1.5), [[5, 5, 5]], atol=1e-6)
+
+    def test_region_fill_does_not_mix_colours(self):
+        from hy3dgen.surface_inpaint import surface_inpaint
+        n = 40
+        x, y = np.meshgrid(np.linspace(0, 1, n), np.linspace(0, 1, n))
+        v = np.stack([x.ravel(), y.ravel(), np.zeros(n * n)], 1).astype(np.float32)
+        a = (np.arange(n - 1)[:, None] * n + np.arange(n - 1)).ravel()
+        f = np.concatenate([np.stack([a, a + 1, a + n], 1), np.stack([a + 1, a + n + 1, a + n], 1)])
+        tex = np.zeros((128, 128, 3), np.float32)
+        white, navy = np.array([.9, .9, .95]), np.array([.15, .15, .3])
+        tex[:, :64], tex[:, 64:] = white, navy
+        trust = np.zeros((128, 128), np.float32)
+        trust[:, :26] = trust[:, 102:] = 1
+        flat = surface_inpaint(tex, trust, v, f, v[:, :2], f, keep_seen=True, colours=4)
+        pure = np.minimum(np.abs(flat - white).max(-1), np.abs(flat - navy).max(-1)) < 0.08
+        self.assertGreater(pure.mean(), 0.85)
+
+    def test_suit_colour_on_hair_is_found(self):
+        from hy3dgen.production import _off_colour
+        img = np.full((1024, 1024, 3), (0.9, 0.45, 0.42), np.float32)
+        img[:, 512:] *= 0.6                       # shaded hair
+        img[300:360, 300:360] = (0.13, 0.13, 0.2)  # the suit
+        img[700:702, :] = 0.05                    # an ink line
+        off = _off_colour(img, np.ones(img.shape[:2], bool))
+        self.assertTrue(off[305:355, 305:355].all())
+        self.assertFalse(off[:, 520:].any())
+        self.assertFalse(off[600:, :].any())
+
+    def test_mitten_hand_gets_thumb_and_finger_bones(self):
+        from hy3dgen.rigging.skeleton import Skeleton, add_mitten_fingers, count_fingers
+        from skimage.measure import marching_cubes
+        h = 0.005
+        grid = np.stack(np.meshgrid(np.arange(-.06, .06, h), np.arange(.26, .6, h), np.arange(-.06, .13, h),
+                                    indexing='ij'), -1)
+
+        def rod(a, b, r):
+            a, b = np.array(a), np.array(b)
+            t = np.clip(((grid - a) @ (b - a)) / ((b - a) @ (b - a)), 0, 1)
+            return np.linalg.norm(grid - a - t[..., None] * (b - a), axis=-1) - r
+        sdf = np.minimum(rod([0, .55, 0], [0, .33, 0], .035), rod([0, .48, 0], [0, .38, .09], .015))
+        verts, faces, _, _ = marching_cubes(sdf, 0)
+        V, F, n, names, pos = [], [], 0, ['Hips'], [[0, 1., 0]]
+        for s, k in ((1, 'L'), (-1, 'R')):
+            hand = trimesh.Trimesh(verts * h + grid[0, 0, 0] + [s * .5, 0, 0], faces, process=False)
+            V.append(hand.vertices)
+            F.append(hand.faces + n)
+            n += len(hand.vertices)
+            names += [f'{k}_Hand', f'{k}_Hand_end']
+            pos += [[s * .5, .52, 0], [s * .5, .31, 0]]
+        V, F = np.concatenate(V), np.concatenate(F)
+        sk = Skeleton(names, [-1, 0, 1, 0, 3], np.array(pos), [False, False, True, False, True], [(1, 2), (3, 4)],
+                      rig_type='humanoid', meta={'height': 2.0})
+        self.assertLess(max(count_fingers(sk, V, F)), 4)
+        out = add_mitten_fingers(sk, V, F)
+        self.assertIsNotNone(out)
+        self.assertGreater(out.positions[out.index('L_Thumb_end')][2], 0.05)
+        self.assertLess(abs(out.positions[out.index('L_Middle_end')][2]), 0.02)
+
     def test_arm_fused_to_chest_keeps_its_line(self):
         from hy3dgen.rigging.skeleton import _straighten_fused_top
         y = np.arange(0.5, 0.0, -0.01)

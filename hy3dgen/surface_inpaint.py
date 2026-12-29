@@ -151,6 +151,31 @@ def _drop_stains(known, edges, area, n, col, conf, max_area, step=0.06, max_conf
     return known & ~stain
 
 
+def _palette(col, known, colours):
+    """Label every known vertex with one of a few main colours (k-means in Lab)."""
+    lab = cv2.cvtColor(col[known].astype(np.float32).clip(0, 1)[None], cv2.COLOR_RGB2LAB)[0]
+    k = min(colours, len(lab))
+    cv2.setRNGSeed(0)
+    crit = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.2)
+    return cv2.kmeans(lab, k, None, crit, 2, cv2.KMEANS_PP_CENTERS)[1].ravel(), k
+
+
+def _diffuse_regions(pos, normals, edges, known, col, colours):
+    """Fill with whole regions of colour. Plain diffusion between white armour, a dark suit and a pink
+    stripe gives a muddy mix that is none of them; here every vertex goes to the colour group with the
+    strongest influence and takes that group's local shade."""
+    label, k = _palette(col, known, colours)
+    member = np.zeros((len(pos), k))
+    member[np.where(known)[0], label] = 1
+    values = np.concatenate([member] + [member * col[:, c:c + 1] for c in range(3)], axis=1)
+    out = _diffuse(pos, normals, edges, known, values)
+    share = np.maximum(out[:, :k], 0)
+    shade = np.stack([out[:, k * (c + 1):k * (c + 2)] for c in range(3)], 2) / np.maximum(share, 1e-9)[..., None]
+    pick = share ** 6
+    pick /= np.maximum(pick.sum(1, keepdims=True), 1e-30)
+    return np.where(known[:, None], col, np.clip((pick[..., None] * shade).sum(1), 0, 1))
+
+
 def _diffuse(pos, normals, edges, known, col):
     """Harmonic fill of the unknown vertices; concave creases (hair on back) barely conduct."""
     n = len(pos)
@@ -177,13 +202,14 @@ def _diffuse(pos, normals, edges, known, col):
 
 
 def surface_inpaint(texture, trust, vtx_pos, pos_idx, vtx_uv, uv_idx,
-                    min_island=1e-4, erode=0, max_stain=6e-4, min_contact=0.25, keep_seen=False, skip_rim=0, return_known=False):
+                    min_island=1e-4, erode=0, max_stain=6e-4, min_contact=0.25, keep_seen=False, skip_rim=0, colours=0, return_known=False):
     """texture: HxWx3 float in [0, 1]; trust: HxW, 0 where no view saw the texel,
     up to 1 where one saw it head on; vtx_uv: glTF/OpenGL style, v pointing up.
 
     min_island is the smallest trusted patch worth keeping, as a fraction of the total area.
     keep_seen leaves every trusted texel exactly as it is and only fills the rest.
     skip_rim takes the fill colours from that many vertices inside the seen region, past an ink outline.
+    colours > 0 fills with whole regions of that many main colours instead of blending them (flat artwork).
     """
     tex = np.ascontiguousarray(texture, dtype=np.float32)
     h, w = tex.shape[:2]
@@ -219,7 +245,8 @@ def surface_inpaint(texture, trust, vtx_pos, pos_idx, vtx_uv, uv_idx,
             break
         known = kept
     source = _clean(known, edges, area, n, 0, skip_rim) if skip_rim else known
-    fill = _diffuse(pos, normals, edges, source, col)
+    fill = _diffuse_regions(pos, normals, edges, source, col, colours) if colours else \
+        _diffuse(pos, normals, edges, source, col)
     out = _compose(fid, bary, faces, tex, ok, fill.astype(np.float32), known.astype(np.float32), keep_seen)
 
     # Gutters copy the nearest chart texel so that mipmaps and filtering stay clean.

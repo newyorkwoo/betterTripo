@@ -124,6 +124,9 @@ def _fingers_unresolved(skeleton, verts, faces, max_outside=0.4):
            and any(f in n for f in ('Thumb', 'Index', 'Middle', 'Ring', 'Pinky'))]
     if not ids:
         return False
+    from .skeleton import count_fingers
+    if min(count_fingers(skeleton, verts.cpu().numpy(), faces.cpu().numpy())) < 4:
+        return True
     P = torch.as_tensor(skeleton.positions[ids], dtype=torch.float32, device=verts.device)
     return float((winding_number(P, verts, faces).abs() <= 0.5).float().mean()) > max_outside
 
@@ -164,11 +167,15 @@ class AutoRigger:
             skeleton = build_chain_skeleton(wv, self.chain_joints)
         elif rig_type == 'humanoid':
             preset_info = SKELETON_PRESETS.get(skeleton_preset, SKELETON_PRESETS['standard_54'])
-            skeleton = build_humanoid_skeleton(wv, include_fingers=bool(preset_info['include_fingers']))
+            skeleton = build_humanoid_skeleton(wv, include_fingers=bool(preset_info['include_fingers']), faces=wf)
             if preset_info['include_fingers'] and _fingers_unresolved(skeleton, Vt, Ft):
                 # mitten or fist hands: finger bones would float in the air and drive nothing
-                skeleton = build_humanoid_skeleton(wv, include_fingers=False)
+                skeleton = build_humanoid_skeleton(wv, include_fingers=False, faces=wf)
                 fingers_dropped = True
+                from .skeleton import add_mitten_fingers
+                mitten = add_mitten_fingers(skeleton, wv, wf)
+                if mitten is not None:
+                    skeleton = mitten
         else:
             skeleton = SKELETON_BUILDERS[rig_type](wv)
         moved = fix_joints_inside(skeleton, Vt, Ft)
@@ -225,7 +232,9 @@ class AutoRigger:
         report['joints_moved_inside'] = moved
         report['fingers_dropped'] = fingers_dropped
         if fingers_dropped:
-            report['warnings'].append('hands have no separate fingers: rigged without finger bones')
+            report['warnings'].append('hands have no separate fingers: ' + (
+                'the thumb and the joined fingers got one chain each' if skeleton.meta.get('mitten')
+                else 'rigged without finger bones'))
         if contact_info is not None:
             report['contacts'] = contact_info
         report['timings'] = {k: round(v, 3) for k, v in timings.items()}

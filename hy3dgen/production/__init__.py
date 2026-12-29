@@ -131,7 +131,8 @@ def _rig_low(work, rig_type, preset, clips):
         from ..rigging.hair import drop_crumbs
         faces = drop_crumbs(np.asarray(res.mesh.vertices), faces, (d['vertices'], d['faces']))
         cut_file = os.path.join(work, 'cut.npz')
-        np.savez(cut_file, vertices=np.asarray(res.mesh.vertices), faces=faces)
+        np.savez(cut_file, vertices=np.asarray(res.mesh.vertices), faces=faces,
+                 hair=hair['hair'] if hair else np.zeros(len(res.mesh.vertices), bool))
     if rig_type == 'humanoid' and clips:
         from ..rigging.motions import FPS, add_hair_motion, solve_clips
         solved, report['clips'] = solve_clips(res.mesh.vertices, faces, idx, w, res.skeleton.positions,
@@ -202,7 +203,42 @@ def _repair_normals(rgb, min_z=0.3):
     return np.where(w > 1e-3, fixed, rgb)
 
 
-def _repair_maps(work, ao_floor=0.35):
+def _off_colour(rgb, hair):
+    """Texels on hair that are painted in some other colour: the drawing had the suit or armour there."""
+    import cv2
+    lab = cv2.cvtColor(rgb.astype(np.float32), cv2.COLOR_RGB2LAB)[..., 1:]
+    main = np.median(lab[hair], axis=0)
+    # same hue from shadow to full colour counts as hair, so painted strands and shading stay
+    t = np.clip((lab @ main) / max(float(main @ main), 1e-6), 0.3, 1.4)
+    vivid = float(np.linalg.norm(main))
+    limit = 0.25 * vivid if vivid > 20 else 16  # on coloured hair, black and grey are foreign too
+    off = hair & (np.linalg.norm(lab - t[..., None] * main, axis=-1) > limit)
+    r = max(1, rgb.shape[0] // 1024)
+    disc = lambda k: cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1))
+    off = cv2.morphologyEx(off.astype(np.uint8), cv2.MORPH_OPEN, disc(r))  # ink lines stay
+    return (cv2.dilate(off, disc(2 * r)) > 0) & hair
+
+
+def _repair_colours(tex, hit, d, hair):
+    """Fill missed texels, hair from hair and body from body, and recolour hair that shows the suit."""
+    from ..surface_inpaint import _raster, surface_inpaint
+    v, f, uv, uv_f = d['vertices'], d['faces'], d['uv'], d['uv_faces']
+    size = tex.shape[0]
+    fid, _ = _raster((np.c_[uv[:, 0], 1 - uv[:, 1]] * (size - 1))[uv_f].astype(np.float64), size, size)
+    on = hair[f].sum(1) >= 2 if hair is not None else np.zeros(len(f), bool)
+    out, inside = tex.copy(), fid >= 0
+    for part, mine in ((on, True), (~on, False)):
+        sel = inside & part[fid]
+        good = (hit > 0) & sel
+        if mine and good.any():
+            good &= ~_off_colour(tex, good)
+        if good.any() and (sel & ~good).any():
+            fill = surface_inpaint(tex, good.astype(np.float32), v, f[part], uv, uv_f[part], keep_seen=True, colours=6)
+            out[sel] = fill[sel]
+    return surface_inpaint(out, inside.astype(np.float32), v, f, uv, uv_f, keep_seen=True, min_island=0, max_stain=0)
+
+
+def _repair_maps(work, cut_file=None, ao_floor=0.35):
     import cv2
     from PIL import Image
     from ..surface_inpaint import surface_inpaint
@@ -214,8 +250,22 @@ def _repair_maps(work, ao_floor=0.35):
                       for n in ('basecolor', 'roughness', 'metallic')], axis=0)
     d = np.load(os.path.join(work, 'unwrapped.npz'))
     hit = cv2.erode((~missed).astype(np.uint8), np.ones((3, 3), np.uint8)).astype(np.float32)
+    hair = None
+    if cut_file:
+        cut = np.load(cut_file)
+        if 'hair' in cut and cut['hair'].any():
+            from scipy.spatial import cKDTree
+            u = d['vertices']  # Blender is Z-up
+            near = cKDTree(cut['vertices']).query(np.stack([u[:, 0], u[:, 2], -u[:, 1]], 1), k=2)
+            hair = cut['hair'][near[1][:, 0]]
+            # where a cut left two vertices in one place, a face takes the side of its other corners
+            twin = (near[0][:, 1] < 1e-6) & (cut['hair'][near[1][:, 1]] != hair)
+            hair = hair & ~twin
     if hit.any():
-        for n, mode in (('basecolor', 'RGB'), ('roughness', 'L'), ('metallic', 'L')):
+        g = os.path.join(work, 'basecolor.png')
+        tex = _repair_colours(np.asarray(Image.open(g).convert('RGB'), np.float32) / 255, hit, d, hair)
+        Image.fromarray(np.round(tex * 255).astype(np.uint8)).save(g)
+        for n, mode in (('roughness', 'L'), ('metallic', 'L')):
             g = os.path.join(work, f'{n}.png')
             tex = np.asarray(Image.open(g).convert('RGB'), np.float32) / 255
             tex = surface_inpaint(tex, hit, d['vertices'], d['faces'], d['uv'], d['uv_faces'], keep_seen=True)
@@ -274,6 +324,12 @@ def build_production_asset(source, out_dir, target_quads=10000, texture_size=204
             src = os.path.join(work, 'cleaned.glb')
             mesh.export(src)
         common = dict(texture_size=int(texture_size))
+        if rig_type == 'humanoid':
+            from ..face_focus import face_region
+            shape = trimesh.load(src, force='mesh', process=False)
+            face = face_region(shape.vertices, shape.faces)
+            if face is not None:
+                common['face'] = [face[0].tolist(), float(face[1])]
 
         say(0.05, 'Quad retopology')
         t = time.time()
@@ -293,7 +349,7 @@ def build_production_asset(source, out_dir, target_quads=10000, texture_size=204
             bake = pool.submit(_run_blender, 'bake', work, cage=0.015, ao_samples=16, cut=cut_file, **common)
             print_files, report['print'] = _export_print(work, out_dir, formats, float(print_height_mm))
             report.update(bake.result())
-        _repair_maps(work)
+        _repair_maps(work, cut_file)
         _pack_orm(work)
         times['bake'] = time.time() - t
 
