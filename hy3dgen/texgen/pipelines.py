@@ -303,7 +303,8 @@ class Hunyuan3DPaintPipeline:
         return new_image
 
     @torch.no_grad()
-    def __call__(self, mesh, image):
+    def __call__(self, mesh, image, views=None):
+        """``views`` holds optional extra pictures ('back', 'left', 'right') to project like the front one."""
 
         if not isinstance(image, List):
             image = [image]
@@ -354,10 +355,10 @@ class Hunyuan3DPaintPipeline:
             metallic_factor=self.config.metallic_factor, roughness_factor=self.config.roughness_factor)
 
         if self.config.exact_front_projection and original_front_image is not None:
-            from .utils.front_projection import project_front_image_onto_mesh
-            textured_mesh = project_front_image_onto_mesh(
+            from .utils.front_projection import project_views_onto_mesh
+            textured_mesh = project_views_onto_mesh(
                 textured_mesh,
-                original_front_image,
+                {**(views or {}), 'front': original_front_image},
                 strength=self.config.front_projection_strength,
             )
 

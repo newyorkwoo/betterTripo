@@ -237,7 +237,9 @@ def _texture_and_finish(
     stats['params']['exact_front_projection'] = bool(exact_front_projection)
     stats['params']['front_projection_strength'] = float(front_projection_strength)
 
-    textured_mesh = texgen_worker(mesh, image)
+    views = _LAST_SESSION_CACHE.get('views') or {}
+    stats['params']['projected_views'] = ['front', *views] if exact_front_projection else []
+    textured_mesh = texgen_worker(mesh, image, views=views)
     logger.info("---Texture Generation takes %.2f seconds ---" % (time.time() - tmp_time))
     stats['time']['texture generation'] = time.time() - tmp_time
 
@@ -515,7 +517,7 @@ def studio_smart_uv(upload_path=None, texture_size=2048, padding=4):
 
 
 def studio_production(upload_path=None, target_quads=10000, texture_size=2048, rig_type='humanoid',
-                      skeleton_preset='mixamo', formats=None, print_height_mm=150.0, progress=gr.Progress()):
+                      skeleton_preset='mixamo', formats=None, print_height_mm=150.0, clean_texture=False, progress=gr.Progress()):
     """Quads, baked PBR, LODs, parts, rig with clips and engine/print formats in one pack."""
     source = upload_path or _LAST_SESSION_CACHE['asset_path'] or _resolve_studio_mesh(None)
     save_folder = gen_save_folder()
@@ -523,16 +525,11 @@ def studio_production(upload_path=None, target_quads=10000, texture_size=2048, r
         report = build_production_asset(
             source, save_folder, target_quads=int(target_quads), texture_size=int(texture_size), rig_type=rig_type,
             skeleton_preset=skeleton_preset, formats=sorted(set(formats or []) | {'glb'}),
-            print_height_mm=float(print_height_mm), progress=lambda f, m: progress(f, desc=m))
+            print_height_mm=float(print_height_mm), clean_texture=bool(clean_texture), progress=lambda f, m: progress(f, desc=m))
     except RuntimeError as e:
         logger.error(e)
         raise gr.Error(str(e)[:400])
-    name = 'model_rigged.glb' if 'model_rigged.glb' in report['files'] else 'model.glb'
-    with open(os.path.join(CURRENT_DIR, 'assets', 'asset-viewer-template.html'), encoding='utf-8') as f:
-        html = f.read().replace('#src#', f'./{name}')
-    page = os.path.join(save_folder, 'asset_view.html')
-    with open(page, 'w', encoding='utf-8') as f:
-        f.write(html)
+    page = report['files']['asset_view.html']
     viewer = (f'<iframe src="/static/{os.path.relpath(page, SAVE_DIR)}" height="{HTML_HEIGHT}" width="100%" '
               'frameborder="0"></iframe>')
     files = [report.pop('zip')] + list(report.pop('files').values())
@@ -663,6 +660,7 @@ def _gen_shape(
     # Cache for two-stage studio workflow (re-decode / re-texture without diffusion)
     _LAST_SESSION_CACHE['latents'] = latents.detach().cpu() if torch.is_tensor(latents) else latents
     _LAST_SESSION_CACHE['image'] = main_image
+    _LAST_SESSION_CACHE['views'] = {k: v for k, v in image.items() if k != 'front'} if MV_MODE else {}
     _LAST_SESSION_CACHE['mesh'] = mesh
     _LAST_SESSION_CACHE['asset_path'] = None
     _LAST_SESSION_CACHE['save_folder'] = save_folder
@@ -1136,8 +1134,8 @@ def build_app():
                         with gr.Row():
                             exact_front_projection = gr.Checkbox(
                                 value=True,
-                                label='正面原圖精準投影（保留臉部五官與原色）',
-                                info='將原始去背正面圖高解析度投影到正面可見 UV 區域',
+                                label='原圖精準投影（保留臉部五官與原色）',
+                                info='將去背原圖投影到貼圖。有上傳背面或側面圖時，會一併投影',
                                 min_width=150,
                             )
                             front_projection_strength = gr.Slider(
@@ -1183,6 +1181,8 @@ def build_app():
                             value=list(PRODUCTION_FORMATS),
                         )
                         prod_height = gr.Number(value=150, minimum=5, maximum=2000, label='列印高度 (mm)')
+                        prod_clean = gr.Checkbox(value=False, label='先清理貼圖斑點',
+                                                 info='只有舊版生成的模型需要。模型須 Y 軸朝上、面向 +Z')
                         gr.Markdown('骨架類型與命名沿用「骨骼綁定」分頁的設定。人形骨架會附上跑步、跳躍、翻滾動畫。')
                         btn_production = gr.Button(value='產生資產包', variant='primary')
                         prod_out = gr.File(label='資產包', interactive=False, file_count='multiple')
@@ -1440,7 +1440,8 @@ def build_app():
 
         btn_production.click(
             studio_production,
-            inputs=[prod_upload, prod_quads, prod_tex, rig_type, skeleton_preset, prod_formats, prod_height],
+            inputs=[prod_upload, prod_quads, prod_tex, rig_type, skeleton_preset, prod_formats, prod_height,
+                    prod_clean],
             outputs=[prod_out, html_gen_mesh, stats],
         ).then(
             lambda: gr.update(selected='gen_mesh_panel'),

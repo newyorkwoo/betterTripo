@@ -110,6 +110,39 @@ class Tools(unittest.TestCase):
         self.assertLess(np.abs(out[inside] - want).max(), 0.02)
         self.assertGreater(out[~inside].max(-1).min(), 0.9)  # gutters are padded
 
+    def test_every_view_lands_on_its_own_side(self):
+        from PIL import Image
+        from hy3dgen.texgen.utils.front_projection import project_views_onto_mesh
+        box = trimesh.creation.box((1, 2, 0.6))
+        for _ in range(3):
+            box = box.subdivide()
+        box.unmerge_vertices()
+        n = int(np.ceil(np.sqrt(len(box.faces))))
+        cell = np.stack(np.divmod(np.arange(len(box.faces)), n), 1)[:, None] / n
+        uv = (cell + np.array([[.1, .1], [.9, .1], [.1, .9]]) / n).reshape(-1, 2)
+        box.visual = trimesh.visual.TextureVisuals(uv, material=trimesh.visual.material.PBRMaterial(
+            baseColorTexture=Image.new('RGB', (1024, 1024), 'white')))
+        shade = {'front': (200, 0, 0), 'back': (0, 200, 0), 'left': (0, 0, 200), 'right': (200, 0, 200)}
+        views = {}
+        for k, c in shade.items():  # the right half of every picture is darker
+            a = np.zeros((200, 100, 4), np.uint8)
+            a[..., :3], a[..., 3] = c, 255
+            a[:, 50:, :3] //= 2
+            views[k] = Image.fromarray(a)
+        out = project_views_onto_mesh(box, views)
+        tex = np.asarray(out.visual.material.baseColorTexture).astype(int)
+        p, m = out.triangles_center, out.face_normals
+        u = out.visual.uv[out.faces].mean(1)
+        got = tex[((1 - u[:, 1]) * 1023).round().astype(int), (u[:, 0] * 1023).round().astype(int)]
+        # view -> (outward normal, direction that is the right-hand side of the picture)
+        for k, (normal, right) in {'front': ((0, 0, 1), (1, 0, 0)), 'back': ((0, 0, -1), (-1, 0, 0)),
+                                   'left': ((1, 0, 0), (0, 0, -1)), 'right': ((-1, 0, 0), (0, 0, 1))}.items():
+            side = m @ np.array(normal) > 0.99
+            r = p @ np.array(right)
+            for half, div in ((r > 0.1, 2), (r < -0.1, 1)):
+                err = np.abs(got[side & half] - np.array(shade[k]) // div).max()
+                self.assertLess(err, 30, (k, div))
+
     def test_inverted_baked_normals_are_flattened(self):
         from hy3dgen.production import _repair_normals
         img = np.full((256, 256, 3), (170, 128, 247), np.uint8)

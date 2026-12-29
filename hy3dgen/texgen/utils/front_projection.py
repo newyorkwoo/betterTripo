@@ -109,17 +109,102 @@ def _bilinear_sample(img: np.ndarray, fx: np.ndarray, fy: np.ndarray) -> np.ndar
     return (c00 * (1.0 - dx) + c10 * dx) * (1.0 - dy) + (c01 * (1.0 - dx) + c11 * dx) * dy
 
 
+def _turn(v, view):
+    """Rotate about the vertical axis so that ``view`` looks at the model like the front does."""
+    x, y, z = v.T
+    try:
+        a, b = {'front': (x, z), 'back': (-x, -z), 'left': (-z, x), 'right': (z, -x)}[view]
+    except KeyError:
+        raise ValueError(f"Unknown view '{view}'") from None
+    return np.stack([a, y, b], axis=1)
+
+
+def project_views_onto_mesh(mesh, views, strength: float = 1.0):
+    """Project every supplied picture ({'front': image, 'back': ...}); the front has the last word.
+
+    With both front and back artwork the seams between them are filled from the artwork's own
+    colours, because the AI texture underneath only ever saw the front and is mostly grey there.
+    """
+    tex = _extract_texture(mesh)
+    covered = np.zeros(tex.size[::-1], np.float32) if tex is not None else None
+    for view in ('left', 'right', 'back', 'front'):
+        if views.get(view) is not None:
+            mesh = project_front_image_onto_mesh(mesh, views[view], strength=strength, view=view,
+                                                 covered=covered)
+    if covered is not None and strength >= 1 and views.get('front') is not None and views.get('back') is not None:
+        from .surface_inpaint import surface_inpaint
+        faces = np.asarray(mesh.faces)
+        out = surface_inpaint(np.asarray(_extract_texture(mesh), np.float32) / 255, (covered > 0.95).astype(np.float32),
+                              np.asarray(mesh.vertices, np.float32), faces, np.asarray(mesh.visual.uv), faces, keep_seen=True)
+        _set_texture(mesh, Image.fromarray(np.round(out * 255).astype(np.uint8)))
+    return mesh
+
+
+def _vertex_weights(verts, faces, nz, vis, normal_min, normal_full, close_rings=2, min_area=2e-4):
+    """How strongly each vertex takes the artwork, tidied over the welded surface.
+
+    Creases that are too steep to qualify but lie inside the artwork (under the fringe, across an
+    eye) are closed, and slivers with no artwork around them (inside a hand) are left out.
+    """
+    import scipy.sparse as sp
+    from scipy.sparse.csgraph import connected_components
+
+    scale = max(float(np.ptp(verts, axis=0).max()), 1e-9)
+    inv = np.unique(np.round(verts / scale * 1e6).astype(np.int64), axis=0, return_inverse=True)[1].reshape(-1)
+    n = int(inv.max()) + 1
+    w = np.zeros(n, np.float32)
+    own = np.clip((nz - normal_min) / max(normal_full - normal_min, 1e-6), 0, 1) * vis
+    np.maximum.at(w, inv, own)
+    turned = (own == 0) & (w[inv] > 0)  # the other side of a hard edge
+    seen = np.zeros(n, bool)
+    np.logical_or.at(seen, inv, vis)
+    f = inv[faces]
+    e = np.unique(np.sort(f[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1), axis=0)
+    i, j = e.T
+
+    def spread(a, op):
+        out = a.copy()
+        op.at(out, i, a[j])
+        op.at(out, j, a[i])
+        return out
+
+    closed = w
+    for op in (np.maximum, np.minimum):
+        for _ in range(close_rings):
+            closed = spread(closed, op)
+    w = np.where(seen, np.maximum(w, closed), w)
+
+    on = w > 0.25
+    inner = spread(on, np.logical_and)
+    k = inner[i] & inner[j]
+    lab = connected_components(sp.coo_matrix((np.ones(int(k.sum())), (i[k], j[k])), (n, n)), directed=False)[1]
+    tri = verts[faces]
+    area = np.bincount(f.ravel(), np.repeat(np.linalg.norm(
+        np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1), 3), n)
+    core = np.bincount(lab, area * inner, lab.max() + 1) >= min_area * area.sum()
+    near = inner & core[lab]
+    for _ in range(close_rings + 1):
+        near = spread(near, np.logical_or)
+    return np.where(turned, 0.0, np.where(near, w, 0.0)[inv])
+
+
 def project_front_image_onto_mesh(
     mesh,
     image,
     z_res: int = 1024,
     normal_min: float = 0.25,
     normal_full: float = 0.75,
-    z_tol_ratio: float = 0.06,
+    z_tol_ratio: float = 0.02,
     strength: float = 1.0,
     sharpen: float = 0.55,
+    view: str = 'front',
+    covered: np.ndarray = None,
 ):
-    """Project ``image`` orthogonally onto front-facing UV texels of ``mesh``.
+    """Project ``image`` orthogonally onto the UV texels of ``mesh`` that face the given view.
+
+    ``view`` is front, back, left or right as in the multi-view input: 'left' shows the
+    character's own left side, so the face points to the left edge of the picture.
+    ``covered`` (height x width) collects how much of every texel is artwork.
 
     Uses Lanczos upscaling, gentle unsharp masking, and true bilinear sampling so
     anime eyes, highlights, nose, mouth, and bangs stay crisp and free of seam shadows.
@@ -139,6 +224,7 @@ def project_front_image_onto_mesh(
 
     try:
         verts = np.asarray(mesh.vertices, dtype=np.float32)
+        verts = _turn(verts, view)
         faces = np.asarray(mesh.faces, dtype=np.int64)
         uv = np.asarray(uv, dtype=np.float32)
         tex = np.asarray(tex_pil, dtype=np.float32)
@@ -151,13 +237,12 @@ def project_front_image_onto_mesh(
         oh, ow = orig_rgba.shape[:2]
 
         z_front, f_front, (xmin, xmax, ymin, ymax) = _render_front_zbuffer(verts, faces, res=z_res)
-        vnorms = np.asarray(mesh.vertex_normals, dtype=np.float32)
+        vnorms = _turn(np.asarray(mesh.vertex_normals, dtype=np.float32), view)
 
         proj_rgb = np.zeros((th, tw, 3), dtype=np.float32)
         proj_w = np.zeros((th, tw), dtype=np.float32)
 
         f0, f1, f2 = faces[:, 0], faces[:, 1], faces[:, 2]
-        front_idx = np.where(np.maximum(np.maximum(vnorms[f0, 2], vnorms[f1, 2]), vnorms[f2, 2]) > normal_min)[0]
 
         u_img_v = (verts[:, 0] - xmin) / max(xmax - xmin, 1e-6)
         v_img_v = (ymax - verts[:, 1]) / max(ymax - ymin, 1e-6)
@@ -169,17 +254,20 @@ def project_front_image_onto_mesh(
 
         z_span = max(float(verts[:, 2].max() - verts[:, 2].min()), 1e-6)
         z_tol = z_tol_ratio * z_span
-        vis_v = (f_front[zy_v, zx_v] > 0) & (verts[:, 2] >= z_front[zy_v, zx_v] - z_tol)
+        # A vertex on the silhouette can fall on an empty pixel: look at the ones around it.
+        import cv2
+        far = np.where(f_front > 0, z_front, np.float32(1e9)).astype(np.float32)
+        far = np.where(f_front > 0, far, cv2.erode(far, np.ones((3, 3), np.uint8), borderType=cv2.BORDER_REPLICATE))
+        vis_v = verts[:, 2] >= far[zy_v, zx_v] - z_tol
 
-        front_idx = front_idx[vis_v[faces[front_idx]].any(1)]
-        vis_f = vis_v.astype(np.float32)
+        w_v = _vertex_weights(verts, faces, vnorms[:, 2], vis_v, normal_min, normal_full)
+        front_idx = np.where(w_v[faces].max(1) > 0)[0]
 
         orig_rgb = orig_rgba[:, :, :3].astype(np.float32)
         orig_a = orig_rgba[:, :, 3].astype(np.float32) / 255.0
 
         px_v = uv[:, 0] * (tw - 1)
         py_v = (1.0 - uv[:, 1]) * (th - 1)
-        normal_span = max(normal_full - normal_min, 1e-6)
 
         for fi in front_idx:
             i0, i1, i2 = f0[fi], f1[fi], f2[fi]
@@ -206,12 +294,10 @@ def project_front_image_onto_mesh(
             if not mask.any():
                 continue
 
-            nz_p = w0 * vnorms[i0, 2] + w1 * vnorms[i1, 2] + w2 * vnorms[i2, 2]
-            w_front = np.clip((nz_p - normal_min) / normal_span, 0.0, 1.0)
+            w_front = np.clip(w0 * w_v[i0] + w1 * w_v[i1] + w2 * w_v[i2], 0.0, 1.0)
             fx = (w0 * u_img_v[i0] + w1 * u_img_v[i1] + w2 * u_img_v[i2]) * (ow - 1)
             fy = (w0 * v_img_v[i0] + w1 * v_img_v[i1] + w2 * v_img_v[i2]) * (oh - 1)
-            w_vis = np.clip(w0 * vis_f[i0] + w1 * vis_f[i1] + w2 * vis_f[i2], 0.0, 1.0)
-            wt = w_front * w_vis * _bilinear_sample(orig_a, fx, fy)
+            wt = w_front * _bilinear_sample(orig_a, fx, fy)
             upd = mask & (wt > 0.01)
             if not upd.any():
                 continue
@@ -223,6 +309,8 @@ def project_front_image_onto_mesh(
                 sub_rgb[better] = _bilinear_sample(orig_rgb, fx[better], fy[better])
 
         alpha_blend = np.clip((proj_w[:, :, None] - 0.03) / 0.42, 0.0, 1.0) * float(np.clip(strength, 0.0, 1.0))
+        if covered is not None:
+            np.maximum(covered, alpha_blend[..., 0], out=covered)
         blended = tex * (1.0 - alpha_blend) + proj_rgb * alpha_blend
         _set_texture(mesh, Image.fromarray(np.clip(blended, 0, 255).astype(np.uint8), mode='RGB'))
         n_proj = int((proj_w > 0.01).sum())

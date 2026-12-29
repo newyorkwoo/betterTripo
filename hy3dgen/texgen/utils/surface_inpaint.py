@@ -64,7 +64,7 @@ def _gather(fid, bary, faces, tex, trust, n):
 
 
 @nb.njit(cache=True)
-def _compose(fid, bary, faces, tex, ok, fill, conf):
+def _compose(fid, bary, faces, tex, ok, fill, conf, keep):
     out = tex.copy()
     for y in range(fid.shape[0]):
         for x in range(fid.shape[1]):
@@ -75,7 +75,9 @@ def _compose(fid, bary, faces, tex, ok, fill, conf):
             c = 1 - a - b
             i, j, k = faces[f]
             t = 0.0
-            if ok[y, x]:
+            if ok[y, x] and keep:
+                t = 1.0
+            elif ok[y, x]:
                 t = min(max(a * conf[i] + b * conf[j] + c * conf[k], 0.0), 1.0)
                 t = t * t * (3 - 2 * t)
             for ch in range(3):
@@ -175,11 +177,12 @@ def _diffuse(pos, normals, edges, known, col):
 
 
 def surface_inpaint(texture, trust, vtx_pos, pos_idx, vtx_uv, uv_idx,
-                    min_island=1e-4, erode=0, max_stain=6e-4, min_contact=0.25, return_known=False):
+                    min_island=1e-4, erode=0, max_stain=6e-4, min_contact=0.25, keep_seen=False, return_known=False):
     """texture: HxWx3 float in [0, 1]; trust: HxW, 0 where no view saw the texel,
     up to 1 where one saw it head on; vtx_uv: glTF/OpenGL style, v pointing up.
 
     min_island is the smallest trusted patch worth keeping, as a fraction of the total area.
+    keep_seen leaves every trusted texel exactly as it is and only fills the rest.
     """
     tex = np.ascontiguousarray(texture, dtype=np.float32)
     h, w = tex.shape[:2]
@@ -200,7 +203,7 @@ def surface_inpaint(texture, trust, vtx_pos, pos_idx, vtx_uv, uv_idx,
     normals, farea = _vertex_normals(pos, faces)
     area = np.bincount(faces.ravel(), np.repeat(farea / 3, 3), n)
     edges = _edges(faces)
-    known = (good > 0.6 * total) & (total > 0)
+    known = (good > (0.1 if keep_seen else 0.6) * total) & (total > 0)
     cleaned = _clean(known, edges, area, n, min_island * area.sum(), erode)
     if cleaned.any():
         known = cleaned
@@ -215,7 +218,7 @@ def surface_inpaint(texture, trust, vtx_pos, pos_idx, vtx_uv, uv_idx,
             break
         known = kept
     fill = _diffuse(pos, normals, edges, known, col)
-    out = _compose(fid, bary, faces, tex, ok, fill.astype(np.float32), known.astype(np.float32))
+    out = _compose(fid, bary, faces, tex, ok, fill.astype(np.float32), known.astype(np.float32), keep_seen)
 
     # Gutters copy the nearest chart texel so that mipmaps and filtering stay clean.
     empty = (fid < 0)

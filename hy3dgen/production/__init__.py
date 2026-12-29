@@ -5,6 +5,7 @@
 Quad retopology, high-to-low PBR baking, LODs, body-part separation, rigging, print-ready
 STL/3MF and engine formats (GLB, FBX, USDZ, OBJ). Everything runs locally; Blender does the heavy lifting.
 """
+import base64
 import json
 import os
 import shutil
@@ -218,10 +219,27 @@ def _pack_orm(work):
                         for n in ('ao', 'roughness', 'metallic')]).save(os.path.join(work, 'orm.png'))
 
 
+def _viewer_page(out_dir, glb):
+    """A page with the model inside it, so that it also opens with a double click (needs internet once
+    for the viewer script)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, '..', '..', 'assets', 'asset-viewer-template.html'), encoding='utf-8') as f:
+        html = f.read()
+    with open(glb, 'rb') as f:
+        data = base64.b64encode(f.read()).decode()
+    page = os.path.join(out_dir, 'asset_view.html')
+    with open(page, 'w', encoding='utf-8') as f:
+        f.write(html.replace('#src#', 'data:model/gltf-binary;base64,' + data))
+    return page
+
+
 def build_production_asset(source, out_dir, target_quads=10000, texture_size=2048, rig_type='none',
                            skeleton_preset='mixamo', formats=FORMATS, lod_ratios=(0.5, 0.25, 0.1),
-                           print_height_mm=150.0, clips=('run', 'jump', 'roll'), make_zip=True, progress=None):
-    """Build the asset pack and return its report. ``source`` is a path or a trimesh object."""
+                           print_height_mm=150.0, clips=('run', 'jump', 'roll'), make_zip=True, progress=None,
+                           clean_texture=False):
+    """Build the asset pack and return its report. ``source`` is a path or a trimesh object.
+
+    ``clean_texture`` first removes the colour specks of models textured by older versions."""
     unknown = set(formats) - set(FORMATS)
     if unknown:
         raise ValueError(f'Unknown formats: {sorted(unknown)}')
@@ -234,6 +252,12 @@ def build_production_asset(source, out_dir, target_quads=10000, texture_size=204
         if src is None or not src.lower().endswith(('.glb', '.gltf')):
             mesh = trimesh.load(src, force='mesh') if src else source
             src = os.path.join(work, 'source.glb')
+            mesh.export(src)
+        if clean_texture:
+            say(0.02, 'Cleaning the texture')
+            from ..texgen.utils.clean_texture import clean_texture as clean
+            mesh = clean(trimesh.load(src, force='mesh', process=False))
+            src = os.path.join(work, 'cleaned.glb')
             mesh.export(src)
         common = dict(texture_size=int(texture_size))
 
@@ -269,6 +293,8 @@ def build_production_asset(source, out_dir, target_quads=10000, texture_size=204
         os.makedirs(tex_dir, exist_ok=True)
         for n in ('basecolor', 'normal', 'orm'):
             files[f'textures/{n}.png'] = shutil.copy(os.path.join(work, f'{n}.png'), tex_dir)
+        if 'model_rigged.glb' in files or 'model.glb' in files:
+            files['asset_view.html'] = _viewer_page(out_dir, files.get('model_rigged.glb') or files['model.glb'])
         times['export'] = time.time() - t
     report['time_sec'] = {k: round(v, 1) for k, v in times.items()}
     report['time_sec']['total'] = round(time.time() - t0, 1)
@@ -279,6 +305,8 @@ def build_production_asset(source, out_dir, target_quads=10000, texture_size=204
         zp = os.path.join(out_dir, 'asset_pack.zip')
         with zipfile.ZipFile(zp, 'w', zipfile.ZIP_DEFLATED, compresslevel=1) as z:
             for name in files:
+                if name == 'asset_view.html':
+                    continue  # repeats model_rigged.glb
                 z.write(files[name], name)
             if 'obj' in formats and os.path.exists(os.path.join(out_dir, 'model.mtl')):
                 z.write(os.path.join(out_dir, 'model.mtl'), 'model.mtl')
