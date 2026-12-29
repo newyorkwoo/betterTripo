@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<script src="https://cdn.jsdelivr.net/npm/@google/model-viewer@3.5.0/dist/model-viewer.min.js" type="module"></script>
+<style>
+  html, body { margin: 0; height: 100%; font: 14px system-ui, sans-serif; background: #f3f4f6; }
+  body { display: flex; flex-direction: column; }
+  model-viewer { flex: 1; width: 100%; min-height: 0; }
+  nav { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; padding: 10px; }
+  button { border: 1px solid #c7cad1; background: #fff; color: #1f2430; border-radius: 6px; padding: 7px 14px; font: inherit; cursor: pointer; }
+  button[aria-pressed=true] { background: #4648b0; border-color: #4648b0; color: #fff; }
+</style>
+</head>
+<body>
+<model-viewer id="mv" src="#src#" camera-controls camera-orbit="35deg 82deg 200%" max-camera-orbit="auto auto 400%" interaction-prompt="none"
+              environment-image="neutral" tone-mapping="aces" shadow-intensity="0.9" animation-crossfade-duration="0"></model-viewer>
+<nav id="clips"></nav>
+<script>
+  const mv = document.getElementById('mv'), nav = document.getElementById('clips');
+  const LABELS = { run: '跑步', jump: '跳躍', roll: '翻滾' };
+  mv.addEventListener('load', () => {
+    if (!mv.availableAnimations.length) return;
+    const add = (label, clip) => {
+      const b = document.createElement('button');
+      b.textContent = label;
+      b.onclick = () => {
+        for (const o of nav.children) o.setAttribute('aria-pressed', o === b);
+        if (clip) { mv.animationName = clip; mv.play(); } else { mv.pause(); mv.currentTime = 0; }
+      };
+      nav.append(b);
+      return b;
+    };
+    const buttons = mv.availableAnimations.map(n => add(LABELS[n] || n, n));
+    add('暫停', null);
+    (buttons[mv.availableAnimations.indexOf('run')] || buttons[0]).click();
+  }, { once: true });
+</script>
+</body>
+</html>

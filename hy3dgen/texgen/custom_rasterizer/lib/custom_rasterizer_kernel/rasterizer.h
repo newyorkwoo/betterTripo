@@ -4,7 +4,16 @@
 #include <torch/extension.h>
 #include <vector>
 #include <ATen/ATen.h>
+#ifdef WITH_CUDA
 #include <ATen/cuda/CUDAContext.h> // For CUDA context
+#else
+#ifndef __host__
+#define __host__
+#endif
+#ifndef __device__
+#define __device__
+#endif
+#endif
 
 #define INT64 unsigned long long
 #define MAXINT 2147483647
@@ -40,8 +49,10 @@ __host__ __device__  inline bool isBarycentricCoordInBounds(float* barycentricCo
            barycentricCoord[2] >= 0.0 && barycentricCoord[2] <= 1.0;
 }
 
+#ifdef WITH_CUDA
 std::vector<torch::Tensor> rasterize_image_gpu(torch::Tensor V, torch::Tensor F, torch::Tensor D,
     int width, int height, float occlusion_truncation, int use_depth_prior);
+#endif
 
 std::vector<std::vector<torch::Tensor>> build_hierarchy(std::vector<torch::Tensor> view_layer_positions, std::vector<torch::Tensor> view_layer_normals, int num_level, int resolution);
 

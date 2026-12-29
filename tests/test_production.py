@@ -1,0 +1,163 @@
+"""python -m unittest tests.test_production   (Blender tests are skipped when Blender is missing)"""
+import os
+import tempfile
+import unittest
+
+import numpy as np
+import trimesh
+
+from hy3dgen.production import build_production_asset, find_blender, joint_part
+from hy3dgen.rigging.geodesic import solve
+from hy3dgen.rigging.motions import CLIPS, solve_clips
+from hy3dgen.studio_tools import adaptive_head_retopology, check_printability, run_retopology
+
+
+def seam_split(mesh):
+    """Give every face its own vertices, like the worst case of UV seams in a GLB."""
+    return trimesh.Trimesh(mesh.vertices[mesh.faces].reshape(-1, 3), np.arange(len(mesh.faces) * 3).reshape(-1, 3),
+                           process=False)
+
+
+class Tools(unittest.TestCase):
+    def setUp(self):
+        self.mesh = trimesh.creation.icosphere(subdivisions=5)
+
+    def test_seams_are_not_holes(self):
+        self.assertTrue(check_printability(seam_split(self.mesh))['print_ready'])
+
+    def test_retopology_hits_target_and_stays_closed(self):
+        out, _ = run_retopology(seam_split(self.mesh), 2000)
+        self.assertLessEqual(len(out.faces), 2000)
+        self.assertTrue(check_printability(out)['print_ready'])
+
+    def test_adaptive_retopology_has_no_crack(self):
+        out, stats = adaptive_head_retopology(self.mesh, 1500, 1500)
+        self.assertTrue(check_printability(out)['print_ready'])
+        self.assertLess(stats['after_faces'], 3200)
+
+    def test_geodesic_goes_around_walls(self):
+        occ = np.ones((5, 5, 1), bool)
+        occ[2, :4] = False
+        seeds = np.full((1, occ.sum()), np.inf)
+        seeds[0, 0] = 0
+        end = [tuple(i) for i in np.argwhere(occ)].index((4, 0, 0))
+        self.assertAlmostEqual(float(solve(occ, seeds)[0, end]), 4 * 1.4142 + 4, places=3)  # up to the gap and back down
+
+    def test_skeleton_centre_ignores_vertex_density(self):
+        from hy3dgen.rigging.skeleton import build_humanoid_skeleton
+
+        def limb(x, y0, y1, r, n):
+            t, y = np.random.default_rng(0).random((2, n))
+            return np.stack([x + r * np.cos(6.283 * t), y0 + y * (y1 - y0), r * np.sin(6.283 * t)], 1)
+
+        body = np.concatenate([limb(.13, 0, .9, .08, 9000), limb(-.13, 0, .9, .08, 3000), limb(0, .85, 1.8, .16, 6000),
+                               limb(.35, .8, 1.4, .05, 2000), limb(-.35, .8, 1.4, .05, 2000)])
+        sk = build_humanoid_skeleton(body, include_fingers=False)
+        self.assertLess(abs(sk.positions[sk.names.index('Hips'), 0]), 0.02)
+
+    def test_hair_chains_swing_and_stay_above_the_floor(self):
+        from hy3dgen.rigging.hair import build
+        from hy3dgen.rigging.motions import add_hair_motion
+        names = ['Hips', 'Spine', 'Chest', 'Neck', 'Head', 'Head_end', 'L_UpperLeg', 'R_UpperLeg']
+        pos = np.array([[0, 1, 0], [0, 1.1, 0], [0, 1.25, 0], [0, 1.45, 0], [0, 1.55, 0], [0, 1.8, 0], [.1, .9, 0],
+                        [-.1, .9, 0]], float)
+        parents = [-1, 0, 1, 2, 3, 4, 0, 0]
+        body = trimesh.creation.box((.3, 1.8, .2)).subdivide().subdivide().subdivide().subdivide()
+        body.apply_translation((0, .9, 0))
+        sheet = trimesh.creation.box((.4, .6, .03)).subdivide().subdivide().subdivide().subdivide()
+        sheet.apply_translation((0, 1.4, -.2))
+        m = trimesh.util.concatenate([body, sheet])
+        hair = np.arange(len(m.vertices)) >= len(body.vertices)
+        idx = np.argmin(np.linalg.norm(m.vertices[:, None] - pos[None], axis=2), 1)
+        idx[hair] = 4
+        w = np.ones((len(idx), 1))
+        rig = build(m.vertices, m.faces, idx[:, None], w, names, parents, pos, hair)
+        self.assertGreaterEqual(len(rig['chains']), 3)
+        np.testing.assert_allclose(rig['joint_weights'].sum(1), 1, atol=1e-6)
+        clips, report = solve_clips(m.vertices, rig['faces'], idx[:, None], w, pos, parents, names, contact=~hair)
+        clips, report = add_hair_motion(rig, m.vertices, rig['faces'], clips, report)
+        j = rig['chains'][0, 1]
+        self.assertGreater(np.abs(clips['jump'][0][:, j] - np.eye(3)).max(), 0.05)
+        np.testing.assert_allclose(clips['run'][0][0], clips['run'][0][-1], atol=1e-6)
+        self.assertLess(report['roll']['hair_below_floor_pct'], report['roll']['hair_below_floor_pct_rigid'])
+        self.assertIsNone(build(m.vertices, m.faces, idx[:, None], w, names, parents, pos, np.zeros_like(hair)))
+
+    def test_unseen_texture_is_filled_along_the_surface(self):
+        # Two balls share an atlas: a blue one with an unseen side, next to it a red one.
+        import xatlas
+        from hy3dgen.texgen.utils.surface_inpaint import _raster, surface_inpaint
+        a = trimesh.creation.icosphere(subdivisions=4)
+        both = trimesh.util.concatenate([a, a.copy().apply_translation([3, 0, 0])])
+        vmap, faces, uv = xatlas.parametrize(both.vertices, both.faces)
+        pos, size = both.vertices[vmap], 512
+        fid, bary = _raster((np.c_[uv[:, 0], 1 - uv[:, 1]] * (size - 1))[faces].astype(float), size, size)
+        inside = fid >= 0
+        b = np.dstack([bary, 1 - bary.sum(-1)])[inside]
+        p = (pos[faces[fid[inside]]] * b[..., None]).sum(1)
+        red, blue = np.array([1, 0, 0.]), np.array([0, 0, 1.])
+        want = np.where(p[:, :1] > 1.5, red, blue)
+        trust = np.zeros((size, size), np.float32)
+        trust[inside] = np.where((p[:, 0] < 1.5) & (p[:, 2] < -0.2), 0, 1)
+        tex = np.zeros((size, size, 3), np.float32)
+        tex[inside] = want
+        tex[trust == 0] = 0.5
+        # A red sliver on the blue ball, on the border of the unseen side and seen only at a glance.
+        stain = np.zeros((size, size), bool)
+        stain[inside] = (p[:, 0] < 1.5) & (np.linalg.norm(p - [0.98, 0, -0.17], axis=1) < 0.07)
+        tex[stain & (trust > 0)] = red
+        trust[stain & (trust > 0)] = 0.1
+        out = surface_inpaint(tex, trust, pos, faces, uv, faces, max_stain=2e-3)
+        self.assertLess(np.abs(out[inside] - want).max(), 0.02)
+        self.assertGreater(out[~inside].max(-1).min(), 0.9)  # gutters are padded
+
+    def test_inverted_baked_normals_are_flattened(self):
+        from hy3dgen.production import _repair_normals
+        img = np.full((256, 256, 3), (170, 128, 247), np.uint8)
+        img[100:120, 100:120] = (128, 200, 40)  # points into the surface
+        out = _repair_normals(img)
+        self.assertGreater(out[..., 2].min(), 240)
+        np.testing.assert_array_equal(out[:50], img[:50])  # good detail is untouched
+
+    def test_part_names(self):
+        for name, part in {'mixamorig:LeftHandIndex1': 'left_hand', 'RightFoot': 'right_foot', 'L_UpperArm': 'left_arm',
+                           'mixamorig:RightUpLeg': 'right_leg', 'Head': 'head', 'Spine': 'torso'}.items():
+            self.assertEqual(joint_part(name), part)
+
+    def test_clips_stay_on_the_ground(self):
+        names = ['Hips', 'L_UpperLeg', 'L_LowerLeg', 'R_UpperLeg', 'R_LowerLeg', 'Head']
+        parents = [-1, 0, 1, 0, 3, 0]
+        pos = np.array([[0, 1, 0], [.1, .9, 0], [.1, .5, 0], [-.1, .9, 0], [-.1, .5, 0], [0, 1.6, 0]], float)
+        m = trimesh.creation.box((.4, 1.8, .2)).subdivide().subdivide()
+        m.apply_translation((0, .9, 0))
+        idx = np.argmin(np.linalg.norm(m.vertices[:, None] - pos[None], axis=2), 1)[:, None]
+        clips, _ = solve_clips(m.vertices, m.faces, idx, np.ones((len(idx), 1)), pos, parents, names)
+        self.assertEqual(set(clips), set(CLIPS))
+        self.assertGreater(clips['jump'][1][:, 1].max(), 0.4)
+        np.testing.assert_allclose(clips['run'][0][0], clips['run'][0][-1])
+        np.testing.assert_allclose(clips['roll'][0][-1], np.tile(np.eye(3), (len(names), 1, 1)), atol=1e-6)
+
+
+@unittest.skipUnless(find_blender(), 'Blender not installed')
+class Pipeline(unittest.TestCase):
+    def test_pack(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = build_production_asset(trimesh.creation.capsule(height=2, radius=.5, count=[48, 48]), d,
+                                       target_quads=1000, texture_size=256)
+            self.assertGreater(r['low']['quad_pct'], 95)
+            self.assertTrue(r['print']['watertight'])
+            for f in ('model.glb', 'model.fbx', 'model.usdz', 'model.obj', 'model_LOD3.glb', 'model_print.3mf'):
+                self.assertGreater(os.path.getsize(os.path.join(d, f)), 500, f)
+            self.assertTrue(trimesh.load(os.path.join(d, 'model_print.3mf'), force='mesh').is_watertight
+                            if _has_lxml() else True)
+
+
+def _has_lxml():
+    try:
+        import lxml  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+if __name__ == '__main__':
+    unittest.main()

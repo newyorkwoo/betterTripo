@@ -27,8 +27,16 @@ def load_mesh(mesh):
     return vtx_pos, pos_idx, vtx_uv, uv_idx, texture_data
 
 
-def save_mesh(mesh, texture_data):
-    material = trimesh.visual.texture.SimpleMaterial(image=texture_data, diffuse=(255, 255, 255))
-    texture_visuals = trimesh.visual.TextureVisuals(uv=mesh.visual.uv, image=texture_data, material=material)
+def save_mesh(mesh, texture_data, metallic_factor=0.0, roughness_factor=0.5):
+    # glTF 2.0 PBR metallic-roughness material with the baked albedo as baseColorTexture
+    material = trimesh.visual.material.PBRMaterial(
+        name='hunyuan3d_pbr',
+        baseColorTexture=texture_data,
+        baseColorFactor=[255, 255, 255, 255],
+        metallicFactor=float(metallic_factor),
+        roughnessFactor=float(roughness_factor),
+        doubleSided=False,
+    )
+    texture_visuals = trimesh.visual.TextureVisuals(uv=mesh.visual.uv, material=material)
     mesh.visual = texture_visuals
     return mesh

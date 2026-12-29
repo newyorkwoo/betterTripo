@@ -25,26 +25,67 @@ from .differentiable_renderer.mesh_render import MeshRender
 from .utils.dehighlight_utils import Light_Shadow_Remover
 from .utils.multiview_utils import Multiview_Diffusion_Net
 from .utils.imagesuper_utils import Image_Super_Net
+from .utils.surface_inpaint import surface_inpaint
 from .utils.uv_warp_utils import mesh_uv_wrap
 
 logger = logging.getLogger(__name__)
 
 
+CAMERA_PRESETS = {
+    '4view_fast': {
+        'azims': [0, 90, 180, 270],
+        'elevs': [0, 0, 0, 0],
+        'weights': [1.0, 0.25, 0.6, 0.25],
+    },
+    '6view_full': {
+        'azims': [0, 90, 180, 270, 0, 180],
+        'elevs': [0, 0, 0, 0, 90, -90],
+        'weights': [1.0, 0.1, 0.5, 0.1, 0.05, 0.05],
+    },
+    '6view_front_heavy': {
+        'azims': [0, 90, 180, 270, 0, 180],
+        'elevs': [0, 0, 0, 0, 90, -90],
+        'weights': [1.5, 0.2, 0.5, 0.2, 0.05, 0.05],
+    },
+}
+
+
 class Hunyuan3DTexGenConfig:
 
     def __init__(self, light_remover_ckpt_path, multiview_ckpt_path, subfolder_name):
-        self.device = 'cuda'
+        if torch.cuda.is_available():
+            self.device = 'cuda'
+        elif hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
+            self.device = 'mps'
+        else:
+            self.device = 'cpu'
         self.light_remover_ckpt_path = light_remover_ckpt_path
         self.multiview_ckpt_path = multiview_ckpt_path
 
-        self.candidate_camera_azims = [0, 90, 180, 270, 0, 180]
-        self.candidate_camera_elevs = [0, 0, 0, 0, 90, -90]
-        self.candidate_view_weights = [1, 0.1, 0.5, 0.1, 0.05, 0.05]
+        self.camera_preset = '6view_full'
+        self.candidate_camera_azims = list(CAMERA_PRESETS['6view_full']['azims'])
+        self.candidate_camera_elevs = list(CAMERA_PRESETS['6view_full']['elevs'])
+        self.candidate_view_weights = list(CAMERA_PRESETS['6view_full']['weights'])
 
+        # render_size: resolution of the normal/position conditioning renders and the multiview images.
+        # texture_size: UV texture resolution (8192 = 8K).
+        # bake_render_size: resolution the multiview images are back-projected at. Each rendered pixel is
+        #   splatted into 2x2 texels, so ~texture_size / 2 is needed to fill an 8K atlas densely.
         self.render_size = 2048
         self.texture_size = 2048
+        self.bake_render_size = None  # None -> max(render_size, texture_size // 2)
+        self.uv_padding = None  # None -> scaled with texture_size
+        # glTF PBR metallic-roughness factors written into the material (the paint model predicts albedo only)
+        self.metallic_factor = 0.0
+        self.roughness_factor = 0.5
         self.bake_exp = 4
+        self.bake_feather = 0.012  # fade each view out over this fraction of the image at occlusion borders
+        # Texels no view sees better than this are filled along the surface from their surroundings
+        self.min_bake_cos = 0.03
         self.merge_method = 'fast'
+        # Optional orthographic projection of the original front artwork onto visible front UV texels
+        self.exact_front_projection = False
+        self.front_projection_strength = 1.0
 
         self.pipe_dict = {'hunyuan3d-paint-v2-0': 'hunyuanpaint', 'hunyuan3d-paint-v2-0-turbo': 'hunyuanpaint-turbo'}
         self.pipe_name = self.pipe_dict[subfolder_name]
@@ -91,13 +132,67 @@ class Hunyuan3DPaintPipeline:
         self.models = {}
         self.render = MeshRender(
             default_resolution=self.config.render_size,
-            texture_size=self.config.texture_size)
+            texture_size=self.config.texture_size,
+            device=self.config.device)
 
         self.load_models()
 
+    def set_texture_resolution(self, texture_size: int = None, bake_render_size: int = None):
+        """Change the UV texture resolution (e.g. 8192 for 8K) without reloading the models."""
+        if texture_size is not None:
+            self.config.texture_size = int(texture_size)
+        self.config.bake_render_size = bake_render_size
+        self.render.set_default_texture_resolution(self.config.texture_size)
+        return self
+
+    def set_texture_options(
+        self,
+        texture_size: Optional[int] = None,
+        bake_render_size: Optional[int] = None,
+        uv_padding: Optional[int] = None,
+        bake_exp: Optional[float] = None,
+        metallic_factor: Optional[float] = None,
+        roughness_factor: Optional[float] = None,
+        camera_preset: Optional[str] = None,
+        exact_front_projection: Optional[bool] = None,
+        front_projection_strength: Optional[float] = None,
+    ):
+        """Update texture synthesis, UV packing, blending, PBR, and camera settings without reloading models."""
+        if texture_size is not None:
+            self.config.texture_size = int(texture_size)
+            self.render.set_default_texture_resolution(self.config.texture_size)
+        if bake_render_size is not None:
+            self.config.bake_render_size = int(bake_render_size) if int(bake_render_size) > 0 else None
+        if uv_padding is not None:
+            self.config.uv_padding = int(uv_padding) if int(uv_padding) > 0 else None
+        if bake_exp is not None:
+            self.config.bake_exp = float(bake_exp)
+        if metallic_factor is not None:
+            self.config.metallic_factor = float(metallic_factor)
+        if roughness_factor is not None:
+            self.config.roughness_factor = float(roughness_factor)
+        if camera_preset is not None:
+            if camera_preset not in CAMERA_PRESETS:
+                raise ValueError(f"Unknown camera_preset '{camera_preset}'. Expected one of {list(CAMERA_PRESETS)}")
+            preset = CAMERA_PRESETS[camera_preset]
+            self.config.camera_preset = camera_preset
+            self.config.candidate_camera_azims = list(preset['azims'])
+            self.config.candidate_camera_elevs = list(preset['elevs'])
+            self.config.candidate_view_weights = list(preset['weights'])
+        if exact_front_projection is not None:
+            self.config.exact_front_projection = bool(exact_front_projection)
+        if front_projection_strength is not None:
+            self.config.front_projection_strength = float(front_projection_strength)
+        return self
+
+    def get_bake_render_size(self):
+        if self.config.bake_render_size:
+            return int(self.config.bake_render_size)
+        return int(max(self.config.render_size, self.config.texture_size // 2))
+
     def load_models(self):
-        # empty cude cache
-        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         # Load model
         self.models['delight_model'] = Light_Shadow_Remover(self.config)
         self.models['multiview_model'] = Multiview_Diffusion_Net(self.config)
@@ -127,28 +222,49 @@ class Hunyuan3DPaintPipeline:
 
     def bake_from_multiview(self, views, camera_elevs,
                             camera_azims, view_weights, method='graphcut'):
-        project_textures, project_weighted_cos_maps = [], []
-        project_boundary_maps = []
-        for view, camera_elev, camera_azim, weight in zip(
-            views, camera_elevs, camera_azims, view_weights):
-            project_texture, project_cos_map, project_boundary_map = self.render.back_project(
-                view, camera_elev, camera_azim)
-            project_cos_map = weight * (project_cos_map ** self.config.bake_exp)
-            project_textures.append(project_texture)
-            project_weighted_cos_maps.append(project_cos_map)
-            project_boundary_maps.append(project_boundary_map)
+        if method != 'fast':
+            raise ValueError(f'no method {method}')
+        # Accumulate view by view instead of keeping every projected texture alive:
+        # at 8K one float RGB texture is ~0.8 GB, so 6 views would need ~8 GB of extra VRAM.
+        # Same result as MeshRender.fast_bake_texture.
+        bake_size = self.get_bake_render_size()
+        default_kernel = self.render.bake_unreliable_kernel_size
+        default_feather = self.render.bake_feather
+        self.render.bake_feather = self.config.bake_feather
+        self.render.bake_unreliable_kernel_size = int((2 / 512) * bake_size)
+        texture_merge, trust_map_merge, trust = None, None, None
+        try:
+            for view, camera_elev, camera_azim, weight in zip(
+                views, camera_elevs, camera_azims, view_weights):
+                if isinstance(view, Image.Image) and view.size != (bake_size, bake_size):
+                    view = view.resize((bake_size, bake_size), Image.BICUBIC)
+                project_texture, project_cos_map, _ = self.render.back_project(
+                    view, camera_elev, camera_azim)
+                view_trust = torch.where(project_cos_map > self.config.min_bake_cos, project_cos_map, 0.0)
+                if camera_elev == 0 and camera_azim == 0:
+                    view_trust = (view_trust > 0).float()  # the reference view is always believed
+                project_cos_map = weight * (project_cos_map ** self.config.bake_exp)
+                if texture_merge is None:
+                    texture_merge = torch.zeros_like(project_texture)
+                    trust = torch.zeros_like(view_trust)
+                    trust_map_merge = torch.zeros_like(project_cos_map)
+                view_sum = (project_cos_map > 0).sum()
+                painted_sum = ((project_cos_map > 0) * (trust_map_merge > 0)).sum()
+                if view_sum == 0 or painted_sum / view_sum > 0.99:
+                    continue
+                texture_merge += project_texture * project_cos_map
+                trust_map_merge += project_cos_map
+                trust = torch.maximum(trust, view_trust)
+                del project_texture, project_cos_map
+        finally:
+            self.render.bake_unreliable_kernel_size = default_kernel
+            self.render.bake_feather = default_feather
+        texture_merge = texture_merge / torch.clamp(trust_map_merge, min=1E-12)
+        return texture_merge, trust
 
-        if method == 'fast':
-            texture, ori_trust_map = self.render.fast_bake_texture(
-                project_textures, project_weighted_cos_maps)
-        else:
-            raise f'no method {method}'
-        return texture, ori_trust_map > 1E-8
-
-    def texture_inpaint(self, texture, mask):
-
-        texture_np = self.render.uv_inpaint(texture, mask)
-        texture = torch.tensor(texture_np / 255).float().to(texture.device)
+    def texture_inpaint(self, texture, trust):
+        texture_np = surface_inpaint(texture.cpu().numpy(), trust, *self.render.get_mesh())
+        texture = torch.from_numpy(texture_np).float().to(texture.device)
 
         return texture
 
@@ -200,11 +316,12 @@ class Hunyuan3DPaintPipeline:
                 image_prompt = image[i]
             images_prompt.append(image_prompt)
             
+        original_front_image = images_prompt[0] if images_prompt else None
         images_prompt = [self.recenter_image(image_prompt) for image_prompt in images_prompt]
 
         images_prompt = [self.models['delight_model'](image_prompt) for image_prompt in images_prompt]
 
-        mesh = mesh_uv_wrap(mesh)
+        mesh = mesh_uv_wrap(mesh, texture_size=self.config.texture_size, padding=self.config.uv_padding)
 
         self.render.load_mesh(mesh)
 
@@ -223,18 +340,25 @@ class Hunyuan3DPaintPipeline:
 
         for i in range(len(multiviews)):
             # multiviews[i] = self.models['super_model'](multiviews[i])
-            multiviews[i] = multiviews[i].resize(
-                (self.config.render_size, self.config.render_size))
+            bake_size = self.get_bake_render_size()
+            multiviews[i] = multiviews[i].resize((bake_size, bake_size), Image.BICUBIC)
 
-        texture, mask = self.bake_from_multiview(multiviews,
+        texture, trust = self.bake_from_multiview(multiviews,
                                                  selected_camera_elevs, selected_camera_azims, selected_view_weights,
                                                  method=self.config.merge_method)
 
-        mask_np = (mask.squeeze(-1).cpu().numpy() * 255).astype(np.uint8)
-
-        texture = self.texture_inpaint(texture, mask_np)
+        texture = self.texture_inpaint(texture, trust.squeeze(-1).cpu().numpy())
 
         self.render.set_texture(texture)
-        textured_mesh = self.render.save_mesh()
+        textured_mesh = self.render.save_mesh(
+            metallic_factor=self.config.metallic_factor, roughness_factor=self.config.roughness_factor)
+
+        if self.config.exact_front_projection and original_front_image is not None:
+            from .utils.front_projection import project_front_image_onto_mesh
+            textured_mesh = project_front_image_onto_mesh(
+                textured_mesh,
+                original_front_image,
+                strength=self.config.front_projection_strength,
+            )
 
         return textured_mesh

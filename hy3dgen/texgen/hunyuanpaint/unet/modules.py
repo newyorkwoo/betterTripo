@@ -424,12 +424,22 @@ class UNet2p5DConditionModel(torch.nn.Module):
         torch_dtype = kwargs.pop('torch_dtype', torch.float32)
         config_path = os.path.join(pretrained_model_name_or_path, 'config.json')
         unet_ckpt_path = os.path.join(pretrained_model_name_or_path, 'diffusion_pytorch_model.bin')
+        safetensors_path = os.path.join(pretrained_model_name_or_path, 'diffusion_pytorch_model.safetensors')
         with open(config_path, 'r', encoding='utf-8') as file:
             config = json.load(file)
         unet = UNet2DConditionModel(**config)
         unet = UNet2p5DConditionModel(unet)
-        unet_ckpt = torch.load(unet_ckpt_path, map_location='cpu', weights_only=True)
-        unet.load_state_dict(unet_ckpt, strict=True)
+        if os.path.exists(safetensors_path):
+            from safetensors.torch import load_file
+            unet_ckpt = load_file(safetensors_path, device='cpu')
+            missing, unexpected = unet.load_state_dict(unet_ckpt, strict=False)
+            if missing:
+                print(f"[UNet2p5D] Missing keys ({len(missing)}): {missing[:10]}")
+            if unexpected:
+                print(f"[UNet2p5D] Ignored unexpected keys ({len(unexpected)})")
+        else:
+            unet_ckpt = torch.load(unet_ckpt_path, map_location='cpu', weights_only=True)
+            unet.load_state_dict(unet_ckpt, strict=True)
         unet = unet.to(torch_dtype)
         return unet
 

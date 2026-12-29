@@ -3,7 +3,7 @@
 
 <head>
     <!-- Import the component -->
-    <script src="https://cdn.jsdelivr.net/npm/@google/model-viewer@3.1.1/dist/model-viewer.min.js"
+    <script src="https://cdn.jsdelivr.net/npm/@google/model-viewer@3.5.0/dist/model-viewer.min.js"
             type="module"></script>
     <style>
         body {
@@ -64,6 +64,8 @@
                           rotation-per-second="10deg"
                           src="#src#" disable-tap
                           environment-image="neutral"
+                          tone-mapping="aces"
+                          exposure="1"
                           camera-target="0m 0m 0m"
                           camera-orbit="0deg 90deg 12m"
                           orientation="0deg 0deg 0deg"
@@ -89,6 +91,8 @@
         modelViewers.forEach(modelViewer => {
             modelViewer.addEventListener('load', (event) => {
                 const [material] = modelViewer.model.materials;
+                // keep the asset's own metallic/roughness map when it has one
+                if (material.pbrMetallicRoughness.metallicRoughnessTexture.texture) return;
                 material.pbrMetallicRoughness.setMetallicFactor(0.1);
                 material.pbrMetallicRoughness.setRoughnessFactor(0.5);
             });
@@ -123,7 +127,7 @@
         geometryButton.classList.remove('checked');
         let modelViewer = document.getElementById('modelviewer');
         if (modelViewer.model.materials[0].pbrMetallicRoughness.baseColorTexture.texture !== null) return;
-        modelViewer.environmentImage = '/static/env_maps/white.jpg';
+        modelViewer.environmentImage = 'neutral';  // neutral studio IBL (ACES tone mapping)
         for (let i = 0; i < modelViewer.model.materials.length; i++) {
             modelViewer.model.materials[i].pbrMetallicRoughness.baseColorTexture.setTexture(window_state.textures[i]);
         }

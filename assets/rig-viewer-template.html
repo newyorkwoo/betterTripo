@@ -1,0 +1,575 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Rig Viewer</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #2b2d31; font-family: -apple-system, Arial, sans-serif; color: #e8e8ea; }
+  #panel { position: absolute; top: 12px; right: 12px; width: 256px; max-height: calc(100vh - 24px); overflow-y: auto; background: rgba(20, 21, 24, 0.88); border-radius: 10px; padding: 12px 14px; font-size: 12.5px; z-index: 10; }
+  #panel h1 { font-size: 15px; margin: 0 0 8px; }
+  #panel label { display: block; margin: 8px 0 3px; color: #b9bbc2; }
+  #panel select, #panel input[type=range] { width: 100%; }
+  #panel .row { display: flex; gap: 8px; margin-top: 8px; }
+  #panel button { flex: 1; padding: 6px; border: 0; border-radius: 6px; background: #4b5bd6; color: white; cursor: pointer; font-size: 12px; }
+  #panel button.secondary { background: #44464d; }
+  #panel button.active { background: #1e9e68; box-shadow: 0 0 0 1px #5fd38a inset; }
+  #coord { margin-top: 6px; padding: 5px 8px; border-radius: 6px; background: rgba(255,255,255,0.06); font-family: ui-monospace, SFMono-Regular, monospace; font-size: 11px; color: #d8dae2; }
+  #stats { margin-top: 10px; color: #b9bbc2; line-height: 1.5; }
+  #status { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 16px; pointer-events: none; }
+  .ok { color: #5fd38a; } .bad { color: #ff6b6b; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="status">正在載入含骨骼 3D 模型…</div>
+<div id="panel">
+  <h1>骨骼模型控制</h1>
+  <label>關節</label>
+  <select id="joint"></select>
+  <label>彎曲角度 <span id="angleVal">0°</span> <span id="range" style="opacity:.6"></span></label>
+  <input id="angle" type="range" min="-90" max="90" value="0">
+  <label>旋轉軸</label>
+  <select id="axis"><option value="x">X 軸</option><option value="y">Y 軸</option><option value="z" selected>Z 軸</option></select>
+  <label>滑鼠模式（XYZ 軸拖曳）</label>
+  <div class="row">
+    <button id="modeView" class="secondary">瀏覽視角</button>
+    <button id="modeJoint" class="secondary">移動關節</button>
+    <button id="modeObject" class="secondary">移動物體</button>
+  </div>
+  <div id="coord">X: 0.000 &nbsp; Y: 0.000 &nbsp; Z: 0.000</div>
+  <label>動作預設</label>
+  <div class="row">
+    <select id="animPreset">
+      <option value="none">無（手動 / 靜止）</option>
+      <option value="idle">待機呼吸</option>
+      <option value="walk">走路</option>
+      <option value="run">跑步</option>
+      <option value="wave">揮手</option>
+      <option value="jump">跳躍</option>
+    </select>
+    <button id="wave" style="flex:0 0 68px">播放</button>
+  </div>
+  <label>動作速度 <span id="speedVal">1.0x</span></label>
+  <input id="animSpeed" type="range" min="0.25" max="2.0" step="0.05" value="1.0">
+  <div class="row">
+    <button id="reset" class="secondary">重設</button>
+    <button id="toggleBones" class="secondary">隱藏骨骼</button>
+  </div>
+  <div class="row">
+    <button id="toggleWire" class="secondary">線框模式</button>
+    <button id="exportJoints" class="secondary">匯出 JSON</button>
+  </div>
+  <div id="stats"></div>
+</div>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { TransformControls } from 'three/addons/controls/TransformControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+const BUST = '?t=' + Date.now();  // always load the latest export, not a cached one
+const GLB = '#src#' + BUST;
+const REPORT = '#report#' + BUST;
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(window.devicePixelRatio);
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;  // ACES
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x2b2d31);
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;  // neutral studio IBL
+
+const camera = new THREE.PerspectiveCamera(35, window.innerWidth / window.innerHeight, 0.01, 100);
+camera.position.set(0, 0.1, 4.2);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 0, 0);
+controls.enableDamping = true;
+
+const grid = new THREE.GridHelper(3, 30, 0x55575e, 0x3a3c42);
+grid.position.y = -1.0;
+scene.add(grid);
+
+// World XYZ axis indicator at the origin (R=X, G=Y, B=Z)
+const worldAxes = new THREE.AxesHelper(0.6);
+worldAxes.position.set(-1.1, -1.0, -1.1);
+scene.add(worldAxes);
+
+// Interactive XYZ gizmo (TransformControls)
+const transform = new TransformControls(camera, renderer.domElement);
+transform.setSize(0.75);
+transform.setSpace('world');
+const transformHelper = transform.getHelper();
+scene.add(transformHelper);
+transform.addEventListener('dragging-changed', (e) => {
+  controls.enabled = !e.value;
+});
+transform.addEventListener('objectChange', () => {
+  updateCoordReadout();
+  if (jointMarkerGroup && currentMode === 'joint' && selectedJointObj) {
+    jointsEdited = true;
+    syncJointMarkers();
+  }
+});
+
+let skinned = null, frozenMesh = null, modelRoot = null, helper = null, bones = [], rest = [], restPos = [], rootRestPos = null;
+let jointMarkerGroup = null, jointMarkers = [];
+let currentMode = 'object'; // 'view' | 'joint' | 'object'
+let selectedJointObj = null;
+let jointsEdited = false;
+const raycaster = new THREE.Raycaster();
+const pointer = new THREE.Vector2();
+const $ = (id) => document.getElementById(id);
+
+function updateCoordReadout() {
+  const t = currentMode === 'object' ? modelRoot : (currentMode === 'joint' ? selectedJointObj : null);
+  if (!t) {
+    $('coord').textContent = '瀏覽模式 — 請選擇「移動關節」或「移動物體」';
+    return;
+  }
+  const wp = new THREE.Vector3();
+  t.getWorldPosition(wp);
+  const label = currentMode === 'object' ? '整個物體' : (t.name || '關節');
+  $('coord').textContent = `${label}  X: ${wp.x.toFixed(3)}  Y: ${wp.y.toFixed(3)}  Z: ${wp.z.toFixed(3)}`;
+}
+
+function setJointEditFreeze(freeze) {
+  if (!skinned || !frozenMesh) return;
+  if (freeze) {
+    // Show rigid static copy while dragging joints so the mesh does NOT move or stretch
+    frozenMesh.visible = true;
+    skinned.visible = false;
+  } else {
+    if (jointsEdited) {
+      // Re-bind inverse bind matrices to the newly adjusted joint rest positions
+      skinned.updateMatrixWorld(true);
+      bones.forEach((b) => b.updateMatrixWorld(true));
+      skinned.skeleton.calculateInverses();
+      jointsEdited = false;
+    }
+    skinned.visible = true;
+    frozenMesh.visible = false;
+  }
+}
+
+function setGizmoMode(mode) {
+  currentMode = mode;
+  ['modeView', 'modeJoint', 'modeObject'].forEach((id) => $(id).classList.remove('active'));
+  if (mode === 'view') {
+    setJointEditFreeze(false);
+    $('modeView').classList.add('active');
+    transform.detach();
+  } else if (mode === 'joint') {
+    // Reset pose to clean rest pose before freezing the mesh for bone positioning
+    resetPoseOnly();
+    setJointEditFreeze(true);
+    $('modeJoint').classList.add('active');
+    if (bones.length) {
+      const target = bones.find((b) => b.name === $('joint').value) || bones[0];
+      selectedJointObj = target;
+      transform.setMode('translate');
+      transform.setSize(0.55);
+      transform.attach(target);
+      highlightJointMarkers();
+    }
+  } else if (mode === 'object') {
+    setJointEditFreeze(false);
+    $('modeObject').classList.add('active');
+    if (modelRoot) {
+      selectedJointObj = null;
+      transform.setMode('translate');
+      transform.setSize(0.85);
+      transform.attach(modelRoot);
+      highlightJointMarkers();
+    }
+  }
+  updateCoordReadout();
+}
+
+function buildJointMarkers() {
+  if (jointMarkerGroup) scene.remove(jointMarkerGroup);
+  jointMarkerGroup = new THREE.Group();
+  jointMarkers = [];
+  const geo = new THREE.SphereGeometry(0.016, 12, 12);
+  for (const b of bones) {
+    const mat = new THREE.MeshBasicMaterial({
+      color: b.parent && b.parent.isBone ? 0xffe066 : 0xff5ca8,
+      depthTest: false,
+      transparent: true,
+      opacity: 0.9,
+    });
+    const m = new THREE.Mesh(geo, mat);
+    m.renderOrder = 1000;
+    m.userData.bone = b;
+    jointMarkerGroup.add(m);
+    jointMarkers.push(m);
+  }
+  scene.add(jointMarkerGroup);
+  syncJointMarkers();
+}
+
+function syncJointMarkers() {
+  if (!jointMarkerGroup) return;
+  const wp = new THREE.Vector3();
+  for (const m of jointMarkers) {
+    m.userData.bone.getWorldPosition(wp);
+    m.position.copy(wp);
+  }
+}
+
+function highlightJointMarkers() {
+  for (const m of jointMarkers) {
+    const b = m.userData.bone;
+    if (currentMode === 'joint' && selectedJointObj === b) {
+      m.material.color.setHex(0x38e0ff);
+      m.scale.setScalar(1.45);
+    } else {
+      m.material.color.setHex(b.parent && b.parent.isBone ? 0xffe066 : 0xff5ca8);
+      m.scale.setScalar(b.name.endsWith('_end') ? 0.65 : 1.0);
+    }
+  }
+}
+
+renderer.domElement.addEventListener('pointerdown', (e) => {
+  if (currentMode !== 'joint' || !jointMarkerGroup || !jointMarkerGroup.visible || transform.dragging) return;
+  const rect = renderer.domElement.getBoundingClientRect();
+  pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+  pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(pointer, camera);
+  const hits = raycaster.intersectObjects(jointMarkers, false);
+  if (hits.length > 0) {
+    const b = hits[0].object.userData.bone;
+    selectedJointObj = b;
+    if (!b.name.endsWith('_end')) $('joint').value = b.name;
+    transform.attach(b);
+    highlightJointMarkers();
+    updateCoordReadout();
+  }
+});
+
+new GLTFLoader().load(GLB, (gltf) => {
+  const root = gltf.scene;
+  modelRoot = root;
+  root.traverse((o) => {
+    if (o.isSkinnedMesh) {
+      skinned = o;
+      o.material = o.material.clone();
+      if (!o.material.map) o.material.color.set(0xb8bcc6);
+      o.frustumCulled = false;
+    }
+  });
+  scene.add(root);
+  rootRestPos = root.position.clone();
+  if (skinned) {
+    // Create a rigid static visual copy used during Move Joint editing
+    frozenMesh = new THREE.Mesh(skinned.geometry, skinned.material);
+    frozenMesh.matrixAutoUpdate = true;
+    skinned.updateMatrixWorld(true);
+    skinned.matrixWorld.decompose(frozenMesh.position, frozenMesh.quaternion, frozenMesh.scale);
+    frozenMesh.visible = false;
+    root.add(frozenMesh);
+  }
+  const box = new THREE.Box3().setFromObject(root);
+  grid.position.y = box.min.y;
+  worldAxes.position.y = box.min.y + 0.005;
+  bones = skinned.skeleton.bones;
+  rest = bones.map((b) => b.quaternion.clone());
+  restPos = bones.map((b) => b.position.clone());
+  helper = new THREE.SkeletonHelper(root);
+  helper.material.depthTest = false;
+  helper.material.linewidth = 2;
+  helper.renderOrder = 999;
+  scene.add(helper);
+  buildJointMarkers();
+  for (const b of bones) {
+    if (b.name.endsWith('_end')) continue;
+    const opt = document.createElement('option');
+    opt.value = b.name; opt.textContent = b.name;
+    $('joint').appendChild(opt);
+  }
+  $('joint').value = bones.find((b) => b.name === 'L_UpperArm') ? 'L_UpperArm' : bones[0].name;
+  updateRange();
+  setGizmoMode('object');
+  const pos = skinned.geometry.attributes.position.count;
+  const faces = skinned.geometry.index ? skinned.geometry.index.count / 3 : pos / 3;
+  $('stats').innerHTML = `${faces.toLocaleString()} faces · ${pos.toLocaleString()} vertices · ${bones.length} joints`;
+  $('status').style.display = 'none';
+  fetch(REPORT).then((r) => r.json()).then((rep) => {
+    const c = rep.checks;
+    const line = (k) => `${k}: <span class="${c[k].pass ? 'ok' : 'bad'}">${c[k].pass ? 'pass' : 'FAIL'}</span>`;
+    $('stats').innerHTML += `<br>validation (${rep.device}): <b class="${rep.pass ? 'ok' : 'bad'}">${rep.pass ? 'PASS' : 'FAIL'}</b><br>` +
+      Object.keys(c).map(line).join('<br>');
+  }).catch(() => {});
+  applyUrlPose();
+}, (xhr) => {
+  if (xhr.total) $('status').textContent = `Loading rigged mesh… ${Math.round(100 * xhr.loaded / xhr.total)}%`;
+}, (err) => { $('status').textContent = 'Failed to load: ' + err; });
+
+// Anatomical joint limits in degrees, per bone-local axis, written for the left side. Bones are axis-
+// aligned at rest (character faces +Z, up +Y, its left is +X). The right side is the mirror image, so its
+// Y and Z rotations flip sign: the same slider value then means the same motion on both sides
+// (e.g. UpperArm Z +90 lifts either arm sideways; -90 would push it through the chest and is not allowed).
+const LIMITS = {
+  Hips: { x: [-180, 180], y: [-180, 180], z: [-180, 180] },
+  Spine: { x: [-30, 45], y: [-40, 40], z: [-30, 30] },
+  Chest: { x: [-30, 45], y: [-40, 40], z: [-30, 30] },
+  Neck: { x: [-40, 40], y: [-60, 60], z: [-30, 30] },
+  Head: { x: [-40, 40], y: [-70, 70], z: [-30, 30] },
+  Shoulder: { x: [-20, 20], y: [-20, 20], z: [-15, 30] },
+  UpperArm: { x: [-170, 50], y: [-90, 90], z: [-10, 160] },
+  LowerArm: { x: [-150, 0], y: [-90, 90], z: [-10, 10] },
+  Hand: { x: [-70, 70], y: [-80, 80], z: [-30, 30] },
+  UpperLeg: { x: [-120, 30], y: [-40, 40], z: [-15, 45] },
+  LowerLeg: { x: [0, 150], y: [-10, 10], z: [-5, 5] },
+  Foot: { x: [-30, 45], y: [-20, 20], z: [-25, 25] },
+};
+function jointLimit(name, ax) {
+  const side = /^R_/.test(name) ? -1 : 1, base = name.replace(/^[LR]_/, '');
+  const lim = LIMITS[base] && LIMITS[base][ax];
+  if (!lim) return { min: -90, max: 90, sign: 1 };
+  return { min: lim[0], max: lim[1], sign: ax === 'x' ? 1 : side };
+}
+function updateRange() {
+  const lim = jointLimit($('joint').value, $('axis').value);
+  $('angle').min = lim.min; $('angle').max = lim.max;
+  $('angle').value = Math.min(lim.max, Math.max(lim.min, +$('angle').value));
+  $('range').textContent = `(${lim.min}° … ${lim.max}°)`;
+}
+
+function applyPose() {
+  if (!skinned) return;
+  const name = $('joint').value, val = +$('angle').value;
+  $('angleVal').textContent = `${val}°`;
+  const deg = val * jointLimit(name, $('axis').value).sign;
+  const b = bones.find((x) => x.name === name);
+  const i = bones.indexOf(b);
+  const axis = new THREE.Vector3(+($('axis').value === 'x'), +($('axis').value === 'y'), +($('axis').value === 'z'));
+  b.quaternion.copy(rest[i]).multiply(new THREE.Quaternion().setFromAxisAngle(axis, THREE.MathUtils.degToRad(deg)));
+}
+$('angle').addEventListener('input', applyPose);
+$('axis').addEventListener('change', () => { updateRange(); applyPose(); });
+$('joint').addEventListener('change', () => {
+  $('angle').value = 0; updateRange(); applyPose();
+  if (currentMode === 'joint') setGizmoMode('joint');
+});
+$('modeView').addEventListener('click', () => setGizmoMode('view'));
+$('modeJoint').addEventListener('click', () => setGizmoMode('joint'));
+$('modeObject').addEventListener('click', () => setGizmoMode('object'));
+$('reset').addEventListener('click', () => {
+  bones.forEach((b, i) => { b.quaternion.copy(rest[i]); if (restPos[i]) b.position.copy(restPos[i]); });
+  if (modelRoot && rootRestPos) modelRoot.position.copy(rootRestPos);
+  jointsEdited = true;
+  if (currentMode !== 'joint') setJointEditFreeze(false);
+  else {
+    skinned.updateMatrixWorld(true);
+    bones.forEach((b) => b.updateMatrixWorld(true));
+    skinned.skeleton.calculateInverses();
+    jointsEdited = false;
+  }
+  $('angle').value = 0; $('angleVal').textContent = '0°'; waving = false;
+  syncJointMarkers();
+  updateCoordReadout();
+});
+$('toggleBones').addEventListener('click', (e) => {
+  helper.visible = !helper.visible;
+  if (jointMarkerGroup) jointMarkerGroup.visible = helper.visible;
+  e.target.textContent = helper.visible ? '隱藏骨骼' : '顯示骨骼';
+});
+$('toggleWire').addEventListener('click', () => { skinned.material.wireframe = !skinned.material.wireframe; });
+$('exportJoints').addEventListener('click', () => {
+  const wp = new THREE.Vector3();
+  const data = {
+    object_offset: modelRoot ? modelRoot.position.toArray().map((v) => +v.toFixed(6)) : [0, 0, 0],
+    joints: bones.map((b) => {
+      b.getWorldPosition(wp);
+      return { name: b.name, world_position: wp.toArray().map((v) => +v.toFixed(6)) };
+    }),
+  };
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'adjusted_joints.json';
+  a.click();
+});
+
+let waving = false, t0 = 0, animSpeed = 1.0;
+const BONE_ALIASES = {
+  Hips: ['Hips', 'mixamorig:Hips'],
+  Spine: ['Spine', 'mixamorig:Spine'],
+  Chest: ['Chest', 'mixamorig:Spine2', 'mixamorig:Spine1'],
+  Neck: ['Neck', 'mixamorig:Neck'],
+  Head: ['Head', 'mixamorig:Head'],
+  L_Shoulder: ['L_Shoulder', 'LeftShoulder', 'mixamorig:LeftShoulder'],
+  R_Shoulder: ['R_Shoulder', 'RightShoulder', 'mixamorig:RightShoulder'],
+  L_UpperArm: ['L_UpperArm', 'LeftUpperArm', 'mixamorig:LeftArm'],
+  L_LowerArm: ['L_LowerArm', 'LeftLowerArm', 'mixamorig:LeftForeArm'],
+  L_Hand: ['L_Hand', 'LeftHand', 'mixamorig:LeftHand'],
+  R_UpperArm: ['R_UpperArm', 'RightUpperArm', 'mixamorig:RightArm'],
+  R_LowerArm: ['R_LowerArm', 'RightLowerArm', 'mixamorig:RightForeArm'],
+  R_Hand: ['R_Hand', 'RightHand', 'mixamorig:RightHand'],
+  L_UpperLeg: ['L_UpperLeg', 'LeftUpperLeg', 'mixamorig:LeftUpLeg'],
+  L_LowerLeg: ['L_LowerLeg', 'LeftLowerLeg', 'mixamorig:LeftLeg'],
+  L_Foot: ['L_Foot', 'LeftFoot', 'mixamorig:LeftFoot'],
+  R_UpperLeg: ['R_UpperLeg', 'RightUpperLeg', 'mixamorig:RightUpLeg'],
+  R_LowerLeg: ['R_LowerLeg', 'RightLowerLeg', 'mixamorig:RightLeg'],
+  R_Foot: ['R_Foot', 'RightFoot', 'mixamorig:RightFoot'],
+};
+function findBone(canon) {
+  const list = BONE_ALIASES[canon] || [canon];
+  return bones.find((x) => list.includes(x.name));
+}
+function resetPoseOnly() {
+  bones.forEach((b, i) => b.quaternion.copy(rest[i]));
+}
+$('animSpeed').addEventListener('input', () => {
+  animSpeed = +$('animSpeed').value;
+  $('speedVal').textContent = `${animSpeed.toFixed(2).replace(/\.00$/, '.0')}x`;
+});
+$('animPreset').addEventListener('change', () => {
+  if ($('animPreset').value === 'none') {
+    waving = false;
+    $('wave').textContent = '播放';
+    resetPoseOnly();
+  } else {
+    if (currentMode === 'joint') setGizmoMode('view');
+    waving = true;
+    t0 = performance.now();
+    $('wave').textContent = '暫停';
+  }
+});
+$('wave').addEventListener('click', () => {
+  if ($('animPreset').value === 'none') $('animPreset').value = 'walk';
+  if (currentMode === 'joint') setGizmoMode('view');
+  waving = !waving;
+  if (waving) t0 = performance.now();
+  $('wave').textContent = waving ? '暫停' : '播放';
+});
+function testPose(rawT) {
+  const t = rawT * animSpeed;
+  const preset = $('animPreset').value;
+  resetPoseOnly();
+  const setRot = (n, rx = 0, ry = 0, rz = 0) => {
+    const b = findBone(n); if (!b) return;
+    const i = bones.indexOf(b);
+    const e = new THREE.Euler(
+      THREE.MathUtils.degToRad(rx),
+      THREE.MathUtils.degToRad(ry),
+      THREE.MathUtils.degToRad(rz),
+      'ZYX'
+    );
+    b.quaternion.copy(rest[i]).multiply(new THREE.Quaternion().setFromEuler(e));
+  };
+  if (preset === 'idle') {
+    const s = Math.sin(t * 1.8);
+    setRot('Spine', 2.0 * s, 0, 0);
+    setRot('Chest', 1.8 * s, 0, 0);
+    setRot('Neck', -1.5 * s, 0, 0);
+    setRot('Head', 0, 6 * Math.sin(t * 0.9), 0);
+    setRot('L_UpperArm', 0, 0, 5 + 2 * s);
+    setRot('R_UpperArm', 0, 0, -5 - 2 * s);
+    setRot('L_LowerArm', -8, 0, 0);
+    setRot('R_LowerArm', -8, 0, 0);
+  } else if (preset === 'walk') {
+    const s = Math.sin(t * 4.0);
+    setRot('Spine', 0, 6 * s, 0);
+    setRot('Chest', 0, -6 * s, 0);
+    setRot('L_UpperLeg', -28 * s, 0, 0);
+    setRot('R_UpperLeg', 28 * s, 0, 0);
+    setRot('L_LowerLeg', Math.max(0, 38 * Math.sin(t * 4.0 + 1.0)), 0, 0);
+    setRot('R_LowerLeg', Math.max(0, -38 * Math.sin(t * 4.0 + 1.0)), 0, 0);
+    setRot('L_UpperArm', 24 * s, 0, 0);
+    setRot('R_UpperArm', -24 * s, 0, 0);
+    setRot('L_LowerArm', -18 - 10 * Math.max(0, s), 0, 0);
+    setRot('R_LowerArm', -18 - 10 * Math.max(0, -s), 0, 0);
+    setRot('Head', 0, -4 * s, 0);
+  } else if (preset === 'run') {
+    const s = Math.sin(t * 7.2);
+    setRot('Spine', 10, 9 * s, 0);
+    setRot('Chest', 4, -8 * s, 0);
+    setRot('L_UpperLeg', -46 * s, 0, 0);
+    setRot('R_UpperLeg', 46 * s, 0, 0);
+    setRot('L_LowerLeg', Math.max(8, 68 * Math.sin(t * 7.2 + 0.9)), 0, 0);
+    setRot('R_LowerLeg', Math.max(8, -68 * Math.sin(t * 7.2 + 0.9)), 0, 0);
+    setRot('L_UpperArm', 40 * s, 0, 0);
+    setRot('R_UpperArm', -40 * s, 0, 0);
+    setRot('L_LowerArm', -70, 0, 0);
+    setRot('R_LowerArm', -70, 0, 0);
+    setRot('Neck', -8, 0, 0);
+  } else if (preset === 'wave') {
+    // Pure XY-plane wave: lift arm gracefully outward with clavicle share, then bend forearm UPWARD
+    // (pure Z rotation) instead of straight toward the camera (X rotation), preventing LBS flattening/twist.
+    const s = Math.sin(t * 4.5);
+    const b = Math.sin(t * 2.25);
+    setRot('R_Shoulder', 0, 0, -14);
+    setRot('R_UpperArm', 0, 0, -58);
+    setRot('R_LowerArm', -10, 0, -62 - 18 * s);
+    setRot('R_Hand', 0, 0, -10 * s);
+    setRot('L_UpperArm', 0, 0, 5 + 1.5 * b);
+    setRot('L_LowerArm', -8, 0, 0);
+    setRot('Head', 0, -4, 4 * b);
+    setRot('Spine', 0, 0, 2 * b);
+  } else if (preset === 'jump') {
+    const c = Math.max(0, Math.sin(t * 3.5));
+    if (modelRoot && rootRestPos) modelRoot.position.y = rootRestPos.y + 0.28 * c;
+    setRot('L_UpperLeg', -24 * c, 0, 0);
+    setRot('R_UpperLeg', -24 * c, 0, 0);
+    setRot('L_LowerLeg', 40 * c, 0, 0);
+    setRot('R_LowerLeg', 40 * c, 0, 0);
+    setRot('L_Shoulder', 0, 0, 14 * c);
+    setRot('R_Shoulder', 0, 0, -14 * c);
+    setRot('L_UpperArm', 0, 0, 12 + 52 * c);
+    setRot('R_UpperArm', 0, 0, -12 - 52 * c);
+    setRot('Spine', -6 * c, 0, 0);
+  }
+}
+
+// URL-driven pose for reproducible checks / screenshots:
+//   ?pose=L_UpperArm:z:45,R_LowerArm:x:-60&cam=front|back|left|right|top|x,y,z&target=x,y,z&wire=1&bones=0&ui=0
+function applyUrlPose() {
+  const q = new URLSearchParams(location.search);
+  if (!q.toString()) return;
+  for (const item of (q.get('pose') || '').split(',').filter(Boolean)) {
+    const [n, ax, deg] = item.split(':');
+    const b = bones.find((x) => x.name === n); if (!b) continue;
+    const v = new THREE.Vector3(+(ax === 'x'), +(ax === 'y'), +(ax === 'z'));
+    b.quaternion.copy(rest[bones.indexOf(b)]).multiply(new THREE.Quaternion().setFromAxisAngle(v, THREE.MathUtils.degToRad(+deg)));
+  }
+  if (q.get('ui_pose')) {  // drive the panel like a user would: joint:axis:value (clamped to the limits)
+    const [n, ax, v] = q.get('ui_pose').split(':');
+    $('joint').value = n; $('axis').value = ax; $('angle').value = 0; updateRange();
+    $('angle').value = Math.min(+$('angle').max, Math.max(+$('angle').min, +v)); applyPose();
+  }
+  if (q.get('target')) controls.target.fromArray(q.get('target').split(',').map(Number));
+  const d = +(q.get('dist') || 4.2), t = controls.target;
+  const cams = { front: [0, 0.1, d], back: [0, 0.1, -d], left: [d, 0.1, 0], right: [-d, 0.1, 0], top: [0, d, 0.01] };
+  const c = q.get('cam');
+  if (c) camera.position.fromArray(cams[c] ? cams[c].map((v, i) => v + t.getComponent(i)) : c.split(',').map(Number));
+  if (q.get('wire') === '1') skinned.material.wireframe = true;
+  if (q.get('bones') === '0') helper.visible = false;
+  if (q.get('ui') === '0') document.querySelector('#panel') && (document.querySelector('#panel').style.display = 'none');
+  controls.update();
+  requestAnimationFrame(() => requestAnimationFrame(() => { document.title = 'ready'; }));
+}
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+renderer.setAnimationLoop(() => {
+  if (waving && skinned) testPose((performance.now() - t0) / 1000);
+  if (jointMarkerGroup && jointMarkerGroup.visible) syncJointMarkers();
+  controls.update();
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>

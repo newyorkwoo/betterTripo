@@ -136,6 +136,7 @@ class MeshRender():
         self.filter_mode = filter_mode
 
         self.bake_angle_thres = 75
+        self.bake_feather = 0.0  # fraction of the image over which a view fades in from its borders
         self.bake_unreliable_kernel_size = int(
             (2 / 512) * max(self.default_resolution[0], self.default_resolution[1]))
         self.bake_mode = bake_mode
@@ -225,10 +226,10 @@ class MeshRender():
         if texture_data is not None:
             self.set_texture(texture_data)
 
-    def save_mesh(self):
+    def save_mesh(self, **material_kwargs):
         texture_data = self.get_texture()
-        texture_data = Image.fromarray((texture_data * 255).astype(np.uint8))
-        return save_mesh(self.mesh_copy, texture_data)
+        texture_data = Image.fromarray((np.clip(texture_data, 0, 1) * 255).astype(np.uint8))
+        return save_mesh(self.mesh_copy, texture_data, **material_kwargs)
 
     def set_mesh(
         self,
@@ -237,11 +238,11 @@ class MeshRender():
         scale_factor=1.15, auto_center=True
     ):
 
-        self.vtx_pos = torch.from_numpy(vtx_pos).to(self.device).float()
-        self.pos_idx = torch.from_numpy(pos_idx).to(self.device).to(torch.int)
+        self.vtx_pos = torch.from_numpy(vtx_pos).float().to(self.device)
+        self.pos_idx = torch.from_numpy(pos_idx).to(torch.int).to(self.device)
         if (vtx_uv is not None) and (uv_idx is not None):
-            self.vtx_uv = torch.from_numpy(vtx_uv).to(self.device).float()
-            self.uv_idx = torch.from_numpy(uv_idx).to(self.device).to(torch.int)
+            self.vtx_uv = torch.from_numpy(vtx_uv).float().to(self.device)
+            self.uv_idx = torch.from_numpy(uv_idx).to(torch.int).to(self.device)
         else:
             self.vtx_uv = None
             self.uv_idx = None
@@ -269,7 +270,7 @@ class MeshRender():
 
         tex = tex.resize(self.texture_size).convert('RGB')
         tex = np.array(tex) / 255.0
-        self.tex = torch.from_numpy(tex).to(self.device)
+        self.tex = torch.from_numpy(tex).float().to(self.device)
         self.tex = self.tex.float()
 
     def set_default_render_resolution(self, default_resolution):
@@ -736,6 +737,14 @@ class MeshRender():
 
         cos_image[visible_mask == 0] = 0
 
+        if self.bake_feather > 0:
+            # Fade a view out towards its occlusion borders, so that another view takes over
+            # gradually instead of leaving the jagged outline of a hand or a lock of hair.
+            inside = (cos_image[..., 0] > 0).cpu().numpy().astype(np.uint8)
+            dist = cv2.distanceTransform(inside, cv2.DIST_L2, 5)
+            ramp = np.clip(dist / (self.bake_feather * max(resolution)), 0.05, 1)
+            cos_image = cos_image * torch.from_numpy(ramp).to(cos_image)[..., None]
+
         method = self.bake_mode if method is None else method
 
         if method == 'linear':
@@ -751,10 +760,31 @@ class MeshRender():
                 self.texture_size[1], self.texture_size[0], uv[..., [1, 0]], cos_image)
             boundary_map = linear_grid_put_2d(
                 self.texture_size[1], self.texture_size[0], uv[..., [1, 0]], sketch_image)
+            if self.bake_feather > 0:
+                texture, cos_map = self._close_splat_gaps(texture, cos_map)
         else:
             raise f'No bake mode {method}'
 
         return texture, cos_map, boundary_map
+
+    @staticmethod
+    def _close_splat_gaps(texture, cos_map, rounds=3):
+        """Pixels are splatted forward into the atlas, so where it is denser than the view single
+        texels are missed and another view shows through as a dot pattern. Fill only texels that
+        are mostly surrounded, which leaves the outline of the visible region where it is."""
+        data = torch.cat([texture, cos_map], -1).permute(2, 0, 1)[:, None]
+        have = (cos_map > 0).permute(2, 0, 1)[None].float()
+        box = torch.ones((1, 1, 3, 3), device=data.device)
+        for _ in range(rounds):
+            count = F.conv2d(have, box, padding=1)
+            gap = (have == 0) & (count >= 5)
+            if not gap.any():
+                break
+            mean = F.conv2d(data * have, box, padding=1) / count.clamp(min=1)
+            data = torch.where(gap, mean, data)
+            have = torch.where(gap, 1.0, have)
+        data = data[:, 0].permute(1, 2, 0)
+        return data[..., :-1], data[..., -1:]
 
     def bake_texture(self, colors, elevs, azims,
                      camera_distance=None, center=None, exp=6, weights=None):
@@ -811,13 +841,28 @@ class MeshRender():
         texture_np, mask = meshVerticeInpaint(
             texture_np, mask, vtx_pos, vtx_uv, pos_idx, uv_idx)
 
-        texture_np = cv2.inpaint(
-            (texture_np *
-             255).astype(
-                np.uint8),
-            255 -
-            mask,
-            3,
-            cv2.INPAINT_NS)
+        texture_u8 = (np.clip(texture_np, 0, 1) * 255).astype(np.uint8)
+        if max(texture_u8.shape[:2]) > 4096:
+            # cv2.inpaint cost grows with the number of hole pixels; at 8K this takes
+            # tens of minutes. Fill holes from a 2K inpaint and keep all baked texels at full res.
+            return self._multiscale_inpaint(texture_u8, mask)
+
+        texture_np = cv2.inpaint(texture_u8, 255 - mask, 3, cv2.INPAINT_NS)
 
         return texture_np
+
+    @staticmethod
+    def _multiscale_inpaint(texture_u8, mask, work_size=2048):
+        h, w = texture_u8.shape[:2]
+        scale = work_size / max(h, w)
+        sw, sh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+        known = (mask > 0).astype(np.float32)
+        tex_f = texture_u8.astype(np.float32)
+        tex_sum = cv2.resize(tex_f * known[..., None], (sw, sh), interpolation=cv2.INTER_AREA)
+        known_sum = cv2.resize(known, (sw, sh), interpolation=cv2.INTER_AREA)
+        small = tex_sum / np.maximum(known_sum, 1e-6)[..., None]
+        small = np.clip(small, 0, 255).astype(np.uint8)
+        small_holes = ((known_sum < 0.5) * 255).astype(np.uint8)
+        small = cv2.inpaint(small, small_holes, 3, cv2.INPAINT_NS)
+        filled = cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
+        return np.where(known[..., None] > 0, texture_u8, filled).astype(np.uint8)
