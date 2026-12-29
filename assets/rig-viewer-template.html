@@ -126,6 +126,7 @@ let jointMarkerGroup = null, jointMarkers = [];
 let currentMode = 'object'; // 'view' | 'joint' | 'object'
 let selectedJointObj = null;
 let jointsEdited = false;
+let moving = new Set();
 const raycaster = new THREE.Raycaster();
 const pointer = new THREE.Vector2();
 const $ = (id) => document.getElementById(id);
@@ -234,7 +235,7 @@ function highlightJointMarkers() {
       m.scale.setScalar(1.45);
     } else {
       m.material.color.setHex(b.parent && b.parent.isBone ? 0xffe066 : 0xff5ca8);
-      m.scale.setScalar(b.name.endsWith('_end') ? 0.65 : 1.0);
+      m.scale.setScalar(moving.has(b) ? 1.0 : 0.65);
     }
   }
 }
@@ -249,7 +250,7 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
   if (hits.length > 0) {
     const b = hits[0].object.userData.bone;
     selectedJointObj = b;
-    if (!b.name.endsWith('_end')) $('joint').value = b.name;
+    if (moving.has(b)) $('joint').value = b.name;
     transform.attach(b);
     highlightJointMarkers();
     updateCoordReadout();
@@ -282,6 +283,15 @@ new GLTFLoader().load(GLB, (gltf) => {
   grid.position.y = box.min.y;
   worldAxes.position.y = box.min.y + 0.005;
   bones = skinned.skeleton.bones;
+  const si = skinned.geometry.attributes.skinIndex, sw = skinned.geometry.attributes.skinWeight;
+  const own = new Set();
+  for (let v = 0; v < si.count; v++)
+    for (let k = 0; k < 4; k++) if (sw.getComponent(v, k) > 0.01) own.add(si.getComponent(v, k));
+  moving = new Set(bones.filter((b) => {  // it, or something below it, carries part of the mesh
+    let hit = false;
+    b.traverse((c) => { hit = hit || own.has(bones.indexOf(c)); });
+    return hit;
+  }));
   rest = bones.map((b) => b.quaternion.clone());
   restPos = bones.map((b) => b.position.clone());
   helper = new THREE.SkeletonHelper(root);
@@ -291,12 +301,12 @@ new GLTFLoader().load(GLB, (gltf) => {
   scene.add(helper);
   buildJointMarkers();
   for (const b of bones) {
-    if (b.name.endsWith('_end')) continue;
+    if (!moving.has(b)) continue;  // end markers move nothing
     const opt = document.createElement('option');
-    opt.value = b.name; opt.textContent = b.name;
+    opt.value = b.name; opt.textContent = jointLabel(b.name);
     $('joint').appendChild(opt);
   }
-  $('joint').value = bones.find((b) => b.name === 'L_UpperArm') ? 'L_UpperArm' : bones[0].name;
+  $('joint').value = (findBone('L_UpperArm') || bones[0]).name;
   updateRange();
   setGizmoMode('object');
   const pos = skinned.geometry.attributes.position.count;
@@ -313,6 +323,27 @@ new GLTFLoader().load(GLB, (gltf) => {
 }, (xhr) => {
   if (xhr.total) $('status').textContent = `Loading rigged mesh… ${Math.round(100 * xhr.loaded / xhr.total)}%`;
 }, (err) => { $('status').textContent = 'Failed to load: ' + err; });
+
+// Joint names differ between the naming presets, and the glTF loader drops the colon of "mixamorig:Hips".
+const MIXAMO = {
+  Hips: 'Hips', Spine: 'Spine', Spine1: 'Chest', Spine2: 'Chest', Neck: 'Neck', Head: 'Head',
+  Shoulder: 'Shoulder', Arm: 'UpperArm', ForeArm: 'LowerArm', UpperArm: 'UpperArm', LowerArm: 'LowerArm', Hand: 'Hand',
+  UpLeg: 'UpperLeg', Leg: 'LowerLeg', UpperLeg: 'UpperLeg', LowerLeg: 'LowerLeg', Foot: 'Foot',
+};
+function canonical(name) {
+  if (/^[LR]_/.test(name)) return name;
+  const m = /^(Left|Right)?(.*)$/.exec(name.replace(/^mixamorig:?/, ''));
+  const base = MIXAMO[m[2]] || m[2];
+  return m[1] ? `${m[1][0]}_${base}` : base;
+}
+const LABELS = {
+  Hips: '骨盆', Spine: '腰', Chest: '胸', Neck: '脖子', Head: '頭', Shoulder: '肩', UpperArm: '上臂', LowerArm: '前臂',
+  Hand: '手', UpperLeg: '大腿', LowerLeg: '小腿', Foot: '腳',
+};
+function jointLabel(name) {
+  const c = canonical(name), side = { L_: '左', R_: '右' }[c.slice(0, 2)] || '', base = side ? c.slice(2) : c;
+  return LABELS[base] ? `${side}${LABELS[base]}（${name}）` : name;
+}
 
 // Anatomical joint limits in degrees, per bone-local axis, written for the left side. Bones are axis-
 // aligned at rest (character faces +Z, up +Y, its left is +X). The right side is the mirror image, so its
@@ -332,7 +363,8 @@ const LIMITS = {
   LowerLeg: { x: [0, 150], y: [-10, 10], z: [-5, 5] },
   Foot: { x: [-30, 45], y: [-20, 20], z: [-25, 25] },
 };
-function jointLimit(name, ax) {
+function jointLimit(boneName, ax) {
+  const name = canonical(boneName);
   const side = /^R_/.test(name) ? -1 : 1, base = name.replace(/^[LR]_/, '');
   const lim = LIMITS[base] && LIMITS[base][ax];
   if (!lim) return { min: -90, max: 90, sign: 1 };
@@ -345,8 +377,17 @@ function updateRange() {
   $('range').textContent = `(${lim.min}° … ${lim.max}°)`;
 }
 
+function stopMotion() {
+  const jumped = $('animPreset').value === 'jump';
+  waving = false;
+  $('animPreset').value = 'none';
+  $('wave').textContent = '播放';
+  if (modelRoot && rootRestPos && jumped) modelRoot.position.copy(rootRestPos);
+}
 function applyPose() {
   if (!skinned) return;
+  if (waving) { stopMotion(); resetPoseOnly(); }  // the slider takes over from a running motion
+  if (currentMode === 'joint') setGizmoMode('view');  // that mode shows a frozen copy of the mesh
   const name = $('joint').value, val = +$('angle').value;
   $('angleVal').textContent = `${val}°`;
   const deg = val * jointLimit(name, $('axis').value).sign;
@@ -356,9 +397,9 @@ function applyPose() {
   b.quaternion.copy(rest[i]).multiply(new THREE.Quaternion().setFromAxisAngle(axis, THREE.MathUtils.degToRad(deg)));
 }
 $('angle').addEventListener('input', applyPose);
-$('axis').addEventListener('change', () => { updateRange(); applyPose(); });
+$('axis').addEventListener('change', () => { $('angle').value = 0; $('angleVal').textContent = '0°'; updateRange(); });
 $('joint').addEventListener('change', () => {
-  $('angle').value = 0; updateRange(); applyPose();
+  $('angle').value = 0; $('angleVal').textContent = '0°'; updateRange();
   if (currentMode === 'joint') setGizmoMode('joint');
 });
 $('modeView').addEventListener('click', () => setGizmoMode('view'));
@@ -375,7 +416,7 @@ $('reset').addEventListener('click', () => {
     skinned.skeleton.calculateInverses();
     jointsEdited = false;
   }
-  $('angle').value = 0; $('angleVal').textContent = '0°'; waving = false;
+  $('angle').value = 0; $('angleVal').textContent = '0°'; stopMotion();
   syncJointMarkers();
   updateCoordReadout();
 });
@@ -402,30 +443,8 @@ $('exportJoints').addEventListener('click', () => {
 });
 
 let waving = false, t0 = 0, animSpeed = 1.0;
-const BONE_ALIASES = {
-  Hips: ['Hips', 'mixamorig:Hips'],
-  Spine: ['Spine', 'mixamorig:Spine'],
-  Chest: ['Chest', 'mixamorig:Spine2', 'mixamorig:Spine1'],
-  Neck: ['Neck', 'mixamorig:Neck'],
-  Head: ['Head', 'mixamorig:Head'],
-  L_Shoulder: ['L_Shoulder', 'LeftShoulder', 'mixamorig:LeftShoulder'],
-  R_Shoulder: ['R_Shoulder', 'RightShoulder', 'mixamorig:RightShoulder'],
-  L_UpperArm: ['L_UpperArm', 'LeftUpperArm', 'mixamorig:LeftArm'],
-  L_LowerArm: ['L_LowerArm', 'LeftLowerArm', 'mixamorig:LeftForeArm'],
-  L_Hand: ['L_Hand', 'LeftHand', 'mixamorig:LeftHand'],
-  R_UpperArm: ['R_UpperArm', 'RightUpperArm', 'mixamorig:RightArm'],
-  R_LowerArm: ['R_LowerArm', 'RightLowerArm', 'mixamorig:RightForeArm'],
-  R_Hand: ['R_Hand', 'RightHand', 'mixamorig:RightHand'],
-  L_UpperLeg: ['L_UpperLeg', 'LeftUpperLeg', 'mixamorig:LeftUpLeg'],
-  L_LowerLeg: ['L_LowerLeg', 'LeftLowerLeg', 'mixamorig:LeftLeg'],
-  L_Foot: ['L_Foot', 'LeftFoot', 'mixamorig:LeftFoot'],
-  R_UpperLeg: ['R_UpperLeg', 'RightUpperLeg', 'mixamorig:RightUpLeg'],
-  R_LowerLeg: ['R_LowerLeg', 'RightLowerLeg', 'mixamorig:RightLeg'],
-  R_Foot: ['R_Foot', 'RightFoot', 'mixamorig:RightFoot'],
-};
 function findBone(canon) {
-  const list = BONE_ALIASES[canon] || [canon];
-  return bones.find((x) => list.includes(x.name));
+  return bones.find((x) => canonical(x.name) === canon);
 }
 function resetPoseOnly() {
   bones.forEach((b, i) => b.quaternion.copy(rest[i]));
@@ -436,10 +455,10 @@ $('animSpeed').addEventListener('input', () => {
 });
 $('animPreset').addEventListener('change', () => {
   if ($('animPreset').value === 'none') {
-    waving = false;
-    $('wave').textContent = '播放';
+    stopMotion();
     resetPoseOnly();
   } else {
+    if (modelRoot && rootRestPos) modelRoot.position.copy(rootRestPos);
     if (currentMode === 'joint') setGizmoMode('view');
     waving = true;
     t0 = performance.now();
@@ -539,13 +558,13 @@ function applyUrlPose() {
   if (!q.toString()) return;
   for (const item of (q.get('pose') || '').split(',').filter(Boolean)) {
     const [n, ax, deg] = item.split(':');
-    const b = bones.find((x) => x.name === n); if (!b) continue;
+    const b = bones.find((x) => x.name === n) || findBone(n); if (!b) continue;
     const v = new THREE.Vector3(+(ax === 'x'), +(ax === 'y'), +(ax === 'z'));
     b.quaternion.copy(rest[bones.indexOf(b)]).multiply(new THREE.Quaternion().setFromAxisAngle(v, THREE.MathUtils.degToRad(+deg)));
   }
   if (q.get('ui_pose')) {  // drive the panel like a user would: joint:axis:value (clamped to the limits)
     const [n, ax, v] = q.get('ui_pose').split(':');
-    $('joint').value = n; $('axis').value = ax; $('angle').value = 0; updateRange();
+    $('joint').value = (findBone(n) || { name: n }).name; $('axis').value = ax; $('angle').value = 0; updateRange();
     $('angle').value = Math.min(+$('angle').max, Math.max(+$('angle').min, +v)); applyPose();
   }
   if (q.get('target')) controls.target.fromArray(q.get('target').split(',').map(Number));

@@ -1,5 +1,6 @@
 """python -m unittest tests.test_production   (Blender tests are skipped when Blender is missing)"""
 import os
+import sys
 import tempfile
 import unittest
 
@@ -59,6 +60,36 @@ class Tools(unittest.TestCase):
         self.assertFalse(off[:, 520:].any())
         self.assertFalse(off[600:, :].any())
 
+    def test_dark_brown_on_hair_is_found(self):
+        from hy3dgen.production import _off_colour
+        img = np.full((1024, 1024, 3), (0.9, 0.45, 0.42), np.float32)
+        img[300:360, 300:360] = (0.27, 0.13, 0.12)  # hair blended with a dark suit: right hue, far too dark
+        off = _off_colour(img, np.ones(img.shape[:2], bool))
+        self.assertTrue(off[305:355, 305:355].all())
+        self.assertFalse(off[600:, :].any())
+
+    def test_arm_pushes_hair_only_backwards(self):
+        from hy3dgen.rigging.hair import _behind
+        back = np.array([0, 0, -1.])
+        p = np.array([[0, 0, .05], [0, 0, -.3], [.5, 0, 0]])  # in front of the arm, behind it, beside it
+        need = _behind(p, np.array([0, .5, 0]), np.array([0, -.5, 0]), back, 0.1)
+        self.assertAlmostEqual(need[0], 0.15)
+        self.assertTrue((need[1:] < 0).all())
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'uses the JavaScript engine of macOS')
+    def test_rig_viewer_knows_bone_names_without_colon(self):
+        # three.js drops the colon of "mixamorig:Hips"; the page then found no joint and nothing moved
+        import subprocess
+        with open(os.path.join(os.path.dirname(__file__), '..', 'assets', 'rig-viewer-template.html')) as f:
+            page = f.read()
+        code = page[page.index('const MIXAMO'):]
+        start = code.index('function canonical')
+        code = code[:code.index('\n}', start) + 2]
+        names = ['mixamorig:LeftArm', 'mixamorigLeftArm', 'mixamorigHips', 'L_UpperArm']
+        out = subprocess.run(['osascript', '-l', 'JavaScript', '-e', code + f'\n{names}.map(canonical).join(" ")'],
+                             capture_output=True, text=True, check=True).stdout
+        self.assertEqual(out.split(), ['L_UpperArm', 'L_UpperArm', 'Hips', 'L_UpperArm'])
+
     def test_mitten_hand_gets_thumb_and_finger_bones(self):
         from hy3dgen.rigging.skeleton import Skeleton, add_mitten_fingers, count_fingers
         from skimage.measure import marching_cubes
@@ -88,6 +119,14 @@ class Tools(unittest.TestCase):
         self.assertIsNotNone(out)
         self.assertGreater(out.positions[out.index('L_Thumb_end')][2], 0.05)
         self.assertLess(abs(out.positions[out.index('L_Middle_end')][2]), 0.02)
+        # the leg next to the hand is not a thumb
+        for i, x in enumerate((.5, -.5)):
+            leg = trimesh.creation.cylinder(radius=.08, height=.3).subdivide_to_size(.006).apply_transform(
+                trimesh.transformations.rotation_matrix(np.pi / 2, [1, 0, 0])).apply_translation([x, .45, -.14])
+            F = np.r_[F, leg.faces + len(V)]
+            V = np.r_[V, leg.vertices]
+        beside = add_mitten_fingers(sk, V, F)
+        np.testing.assert_allclose(beside.positions, out.positions, atol=0.01)
 
     def test_arm_fused_to_chest_keeps_its_line(self):
         from hy3dgen.rigging.skeleton import _straighten_fused_top
@@ -190,6 +229,16 @@ class Tools(unittest.TestCase):
         np.testing.assert_allclose(clips['run'][0][0], clips['run'][0][-1], atol=1e-6)
         self.assertLess(report['roll']['hair_below_floor_pct'], report['roll']['hair_below_floor_pct_rigid'])
         self.assertIsNone(build(m.vertices, m.faces, idx[:, None], w, names, parents, pos, np.zeros_like(hair)))
+
+    def test_overlapping_strands_move_together(self):
+        from hy3dgen.rigging.hair import _move_as_one
+        g = np.stack(np.meshgrid(np.arange(0, .3, .01), np.arange(0, .3, .01), [0, .012, .5], indexing='ij'), -1)
+        layer = np.tile(np.arange(3), g.shape[0] * g.shape[1])
+        W = np.eye(3)[layer]                       # every layer follows a bone of its own
+        out = _move_as_one(g.reshape(-1, 3), W, 2.0)
+        np.testing.assert_allclose(out.sum(1), 1)
+        self.assertLess(np.abs(out[layer == 0] - out[layer == 1]).max(), 0.25)  # layers that touch
+        np.testing.assert_allclose(out[layer == 2], W[layer == 2])              # hair far away is left alone
 
     def test_unseen_texture_is_filled_along_the_surface(self):
         # Two balls share an atlas: a blue one with an unseen side, next to it a red one.

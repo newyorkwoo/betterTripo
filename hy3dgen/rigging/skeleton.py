@@ -363,6 +363,14 @@ def add_mitten_fingers(skeleton, V, F):
         t = (V - wr) @ u
         hand = (t > 0) & (np.linalg.norm(V - wr - t[:, None] * u, axis=1) < 0.07 * H) & (t < 1.6 * length)
         found = None
+        # a hand hanging next to the leg: keep what is connected to the wrist, or the thigh passes for a thumb
+        k = e[hand[e].all(1)]
+        lab = connected_components(coo_matrix((np.ones(len(k)), k.T), (len(V), len(V))), directed=False)[1]
+        if not hand.any():
+            return None
+        at_wrist = np.nonzero(hand)[0]
+        at_wrist = at_wrist[np.argsort(np.linalg.norm(V[at_wrist] - wr, axis=1))[:30]]
+        hand &= lab == np.bincount(lab[at_wrist]).argmax()
         for level in np.linspace(0.05, 0.9, 35) * length:
             m = hand & (t > level)
             k = e[m[e].all(1)]

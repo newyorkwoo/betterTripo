@@ -255,13 +255,16 @@ def _off_colour(rgb, hair, fid=None, faces=None):
     With ``fid`` (face of every texel) and ``faces`` the decision is also made over the surface, because the
     texture of a strand's tip is cut into pieces too small to tell a stain from an ink line."""
     import cv2
-    lab = cv2.cvtColor(rgb.astype(np.float32), cv2.COLOR_RGB2LAB)[..., 1:]
+    lab = cv2.cvtColor(rgb.astype(np.float32), cv2.COLOR_RGB2LAB)
+    light, lab = lab[..., 0], lab[..., 1:]
     main = np.median(lab[hair], axis=0)
     # same hue from shadow to full colour counts as hair, so painted strands and shading stay
-    t = np.clip((lab @ main) / max(float(main @ main), 1e-6), 0.3, 1.4)
+    t = np.clip((lab @ main) / max(float(main @ main), 1e-6), 0.5, 1.4)
     vivid = float(np.linalg.norm(main))
     limit = 0.25 * vivid if vivid > 20 else 16  # on coloured hair, black and grey are foreign too
     off = hair & (np.linalg.norm(lab - t[..., None] * main, axis=-1) > limit)
+    if vivid > 20:  # the brown where hair and a dark suit were blended
+        off |= hair & (light < 0.5 * np.median(light[hair]))
     r = max(1, rgb.shape[0] // 1024)
     disc = lambda k: cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1))
     stain = cv2.morphologyEx(off.astype(np.uint8), cv2.MORPH_OPEN, disc(r))  # ink lines stay

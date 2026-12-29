@@ -68,6 +68,21 @@ def _chin_height(v, axis_x, neck_y, root_y, H, forward):
     return root_y
 
 
+def _move_as_one(p, W, H, rounds=3):
+    """Average the weights ``W`` of hair points ``p`` over what is near in space, not along the surface.
+
+    Strands lie on top of each other but are measured each along itself. Unless what is in one place moves as one,
+    the lower strand comes out through the upper one."""
+    dist, nb = cKDTree(p).query(p, k=min(96, len(p)), distance_upper_bound=0.03 * H)
+    dist, nb = dist.reshape(len(p), -1), nb.reshape(len(p), -1)
+    near = np.where(np.isfinite(dist), np.exp(-(np.minimum(dist, H) / (0.015 * H)) ** 2), 0)
+    near /= near.sum(1, keepdims=True)
+    nb = np.minimum(nb, len(p) - 1)
+    for _ in range(rounds):
+        W = np.stack([(near * W[:, j][nb]).sum(1) for j in range(W.shape[1])], 1)
+    return W
+
+
 def build(V, F, idx, w, names, parents, positions, hair, forward=1.0):
     """Add hair chains to a rig. Returns None for short hair, else a dict with the extended rig and chain ids."""
     V, F = np.asarray(V, float), np.asarray(F)
@@ -201,6 +216,8 @@ def build(V, F, idx, w, names, parents, positions, hair, forward=1.0):
     full = np.zeros_like(W)
     full[:, :base.shape[1]] = base
     full[hang] = W[hang]
+    where = np.nonzero(hang)[0]
+    full[where] = _move_as_one(v[where], full[where], H)
     # light diffusion inside the hair hides the front/back split
     deg = np.maximum(np.bincount(he.reshape(-1), minlength=n), 1)[:, None]
     A = coo_matrix((np.ones(2 * len(he)), (np.r_[he[:, 0], he[:, 1]], np.r_[he[:, 1], he[:, 0]])), shape=(n, n)).tocsr()
@@ -215,7 +232,7 @@ def build(V, F, idx, w, names, parents, positions, hair, forward=1.0):
     new_idx, new_w = order[:, :4].copy(), soft
     pos = np.array(pos)
     return {'names': names, 'parents': parents, 'positions': pos, 'joint_indices': new_idx[inv],
-            'joint_weights': new_w[inv], 'faces': F[keep], 'cut_faces': int((~keep).sum()), 'chains': np.array(chains), 'hanging': hang[inv], 'hair': (hang | (h & (v[:, 1] < root_y) & ~ahead))[inv]}
+            'joint_weights': new_w[inv], 'faces': F[keep], 'cut_faces': int((~keep).sum()), 'chains': np.array(chains), 'forward': forward, 'hanging': hang[inv], 'hair': (hang | (h & (v[:, 1] < root_y) & ~ahead))[inv]}
 
 
 # ----------------------------------------------------------------------------- motion
@@ -234,7 +251,19 @@ def _unit(x):
     return x / np.maximum(np.linalg.norm(x, axis=-1, keepdims=True), 1e-9)
 
 
-CAPSULES = (('Hips', 'Spine', .075), ('Spine', 'Chest', .075), ('Chest', 'Neck', .07), ('Head', 'Head_end', .075))  # no arms: a fast arm hooks the hair and drags it to the wrong side of the body
+CAPSULES = (('Hips', 'Spine', .075), ('Spine', 'Chest', .075), ('Chest', 'Neck', .07), ('Head', 'Head_end', .075))
+# Pushed radially, a fast arm hooks the hair and drags it to the wrong side of the body: arms only push it backwards.
+ARMS = (('L_UpperArm', 'L_LowerArm'), ('L_LowerArm', 'L_Hand'), ('R_UpperArm', 'R_LowerArm'), ('R_LowerArm', 'R_Hand'))
+
+
+def _behind(p, a, b, back, r):
+    """How far points ``p`` must move along ``back`` to lie behind the capsule a-b (negative: already clear)."""
+    flat = lambda q: q - (q @ back)[..., None] * back
+    d, c = _to_segment(flat(p), flat(a), flat(b))
+    ab = flat(b) - flat(a)
+    t = np.clip(((flat(p) - flat(a)) @ ab) / max(ab @ ab, 1e-12), 0, 1)
+    deep = (a @ back) + t * ((b - a) @ back)
+    return np.where(d < r, deep + np.sqrt(np.maximum(r * r - d * d, 0)) - p @ back, -np.inf)
 
 
 def simulate(rig, G, T, H, ground, fps=30, loop=False, substeps=4, stiffness=55.0, damping=5.0, gravity=5.0,
@@ -262,6 +291,15 @@ def simulate(rig, G, T, H, ground, fps=30, loop=False, substeps=4, stiffness=55.
             ia, ib = names.index(a), names.index(b)
             d = _to_segment(pos[chains[:, 1:]], pos[ia], pos[ib])[0]
             caps.append((ia, ib, np.minimum(r * H, d)))  # never push hair that already rests on the body
+    chest = names.index('Chest') if 'Chest' in names else head
+    back0 = np.array([0, 0, -np.sign(rig.get('forward', 1.0))])
+    arms = []
+    for a, b in ARMS:
+        if a in names and b in names:
+            ia, ib = names.index(a), names.index(b)
+            free = np.array([not names[c[0]].startswith('Hair_Front') for c in chains])[:, None]
+            already = np.maximum(_behind(pos[chains[:, 1:]], pos[ia], pos[ib], back0, 0.05 * H), 0)
+            arms.append((ia, ib, already, free))
     frames = len(G)
     seq = list(range(frames))
     if loop:
@@ -285,6 +323,7 @@ def simulate(rig, G, T, H, ground, fps=30, loop=False, substeps=4, stiffness=55.
             vel[:, 1:] = (vel[:, 1:] + dt * force) * np.exp(-damping * dt)
             x[:, 1:] += dt * vel[:, 1:]
             x[:, 0] = target[:, 0]
+            back = _unit((G[p, chest] * (1 - t) + G[f, chest] * t) @ back0)
             for _ in range(3):
                 if len(la):
                     e = x[lb, 1:] - x[la, 1:]
@@ -296,6 +335,10 @@ def simulate(rig, G, T, H, ground, fps=30, loop=False, substeps=4, stiffness=55.
                     d, c = _to_segment(x[:, 1:], Th[ia], Th[ib])
                     push = np.clip(r - d, 0, None)[..., None]
                     x[:, 1:] += push * (x[:, 1:] - c) / np.maximum(d, 1e-6)[..., None]
+                if arms:
+                    for ia, ib, already, free in arms:
+                        need = np.clip(_behind(x[:, 1:], Th[ia], Th[ib], back, 0.05 * H) - already, 0, 0.12 * H) * free
+                        x[:, 1:] += need[..., None] * back
                 low = rig['clearance']
                 x[:, 1:, 1] = np.maximum(x[:, 1:, 1], ground + low)
                 for j in range(1, N):                   # root to tip: exact lengths
