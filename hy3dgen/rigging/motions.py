@@ -69,7 +69,7 @@ def roll_pose(t):
 CLIPS = {'run': (run_pose, 0.7, True), 'jump': (jump_pose, 1.5, False), 'roll': (roll_pose, 1.5, False)}
 
 
-GRIP = {'run': 38, 'jump': 18, 'roll': 30}  # bend of each finger joint, degrees
+GRIP = {'run': 88, 'jump': 18, 'roll': 30}  # bend of each finger joint, degrees; from 70 on it is a fist
 
 
 def _about(axis, a):
@@ -83,6 +83,81 @@ def _euler(deg):
     cx, sx, cy, sy, cz, sz = np.cos(x), np.sin(x), np.cos(y), np.sin(y), np.cos(z), np.sin(z)
     return (np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]]) @ np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
             @ np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]]))
+
+
+def _toward(a, b, most):
+    """Rotation taking direction ``a`` towards ``b``, by no more than ``most`` degrees."""
+    axis = np.cross(a, b)
+    n = np.linalg.norm(axis)
+    if n < 1e-9:
+        return np.eye(3)
+    return _about(axis / n, min(np.arctan2(n, a @ b), np.radians(most)))
+
+
+def _close_hand(R, names, positions, side, grip):
+    """Bend the fingers into the palm; from a tight grip on the thumb lies across them."""
+    ids = [names.index(f'{side}_{k}') for k in ('Middle_1', 'Middle_2', 'Thumb_1') if f'{side}_{k}' in names]
+    if len(ids) < 3:
+        return
+    p = positions
+    axis = np.cross(p[ids[1]] - p[ids[0]], p[ids[2]] - p[ids[0]])
+    five = all(f'{side}_{k}_1' in names for k in ('Index', 'Ring', 'Pinky'))
+    if five:  # the row of knuckles is the hinge
+        row = p[names.index(f'{side}_Index_1')] - p[names.index(f'{side}_Pinky_1')]
+        axis = row * np.sign(row @ axis or 1)
+    else:
+        grip = min(grip, 38)  # joined fingers fold over themselves beyond that
+    axis = axis / max(np.linalg.norm(axis), 1e-9)
+    bend = _about(axis, np.radians(grip))
+    for k in ('Index', 'Middle', 'Ring', 'Pinky'):
+        for i in (1, 2):
+            if f'{side}_{k}_{i}' in names and f'{side}_{k}_end' in names:
+                # square to the finger itself, or a slanted little finger swings out sideways
+                d = p[names.index(f'{side}_{k}_end')] - p[names.index(f'{side}_{k}_1')]
+                own = axis - (axis @ d) / max(d @ d, 1e-12) * d
+                R[names.index(f'{side}_{k}_{i}')] = _about(own / max(np.linalg.norm(own), 1e-9), np.radians(grip))
+    if five and grip >= 70:
+        a, b = (p[names.index(f'{side}_Thumb_{e}')] for e in ('1', 'end'))
+        k1, k2 = (p[names.index(f'{side}_{k}_1')] for k in ('Index', 'Middle'))
+        along = p[ids[1]] - p[ids[0]]
+        # in front of the folded fingers: their first part now points into the palm
+        goal = 0.5 * (k1 + k2) + 1.1 * bend @ along
+        R[ids[2]] = _toward(b - a, goal - a, 85)
+
+
+def _leg_fit(V, idx, w, names, parents, positions, side):
+    """Rest corrections of a leg for running: sideways lean of thigh and shin, and where the foot points.
+
+    A figure modelled with its feet apart would run bow-legged with the shins kicking outwards."""
+    hip, knee, foot = (positions[names.index(f'{side}_{k}')] for k in ('UpperLeg', 'LowerLeg', 'Foot'))
+    mid = 0.5 * (positions[names.index('L_UpperLeg'), 0] + positions[names.index('R_UpperLeg'), 0])
+    out = hip[0] - mid
+    lean = lambda a, b: np.arctan2(b[0] - a[0], a[1] - b[1])
+    thigh, shin = np.arctan2(-0.25 * out, hip[1] - knee[1]), np.arctan2(-0.1 * out, knee[1] - foot[1])
+    below = {names.index(f'{side}_Foot')}
+    for j, q in enumerate(parents):
+        if q in below:
+            below.add(j)
+    on = (w * np.isin(idx, list(below))).sum(1) > 0.6
+    yaw = 0.0
+    if on.sum() > 20:
+        P = V[on][:, [0, 2]]
+        lo, hi = np.percentile(P[:, 1], [20, 80])  # from heel to toes; spread toes would fool a main axis
+        middle = lambda q: 0.5 * (q[:, 0].min() + q[:, 0].max())
+        ends = [P[P[:, 1] <= lo], P[P[:, 1] >= hi]]
+        yaw = np.clip(np.arctan((middle(ends[1]) - middle(ends[0]))
+                                / max(ends[1][:, 1].mean() - ends[0][:, 1].mean(), 1e-6)), -0.5, 0.5)
+    return thigh - lean(hip, knee), shin - lean(knee, foot), -yaw
+
+
+def _straight_leg(R, names, side, fit, pose, turn):
+    """Thigh, shin and foot all move in the running direction, whatever stance the figure was modelled in."""
+    z = np.array([0, 0, 1.0])
+    lean = [_about(z, a) for a in fit[:2]]
+    pitch = [turn @ _euler((pose[f'{side}_{k}'][0], 0, 0)) @ turn for k in ('UpperLeg', 'LowerLeg', 'Foot')]
+    R[names.index(f'{side}_UpperLeg')] = pitch[0] @ lean[0]
+    R[names.index(f'{side}_LowerLeg')] = lean[0].T @ pitch[1] @ lean[1]
+    R[names.index(f'{side}_Foot')] = lean[1].T @ pitch[2] @ _about(np.array([0, 1.0, 0]), fit[2])
 
 
 def world_transforms(positions, parents, local_rot, root_t):
@@ -134,6 +209,8 @@ def solve_clips(V, F, idx, w, positions, parents, canonical_names, clips=tuple(C
     ground = V[body, 1].min()
     # a character modelled facing -z has its left side at -x: turn the clip by 180 degrees
     turn = np.diag([flip, 1.0, flip])
+    legs = {side: _leg_fit(V, idx, w, names, parents, positions, side) for side in 'LR'
+            if all(f'{side}_{k}' in names for k in ('UpperLeg', 'LowerLeg', 'Foot'))}
     out, report = {}, {}
     for clip in clips:
         fn, seconds, loop = CLIPS[clip]
@@ -145,18 +222,12 @@ def solve_clips(V, F, idx, w, positions, parents, canonical_names, clips=tuple(C
             for name, deg in pose.items():
                 if name in names:
                     R[f, names.index(name)] = turn @ _euler(deg) @ turn
-            for side in 'LR':  # fingers close towards the thumb: a loose fist, tighter when tucked
-                ids = [names.index(f'{side}_{k}') for k in ('Middle_1', 'Middle_2', 'Thumb_1')
-                       if f'{side}_{k}' in names]
-                if len(ids) < 3:
-                    continue
-                along = positions[ids[1]] - positions[ids[0]]
-                axis = np.cross(along, positions[ids[2]] - positions[ids[0]])
-                axis /= max(np.linalg.norm(axis), 1e-9)
-                fingers = [names.index(f'{side}_{k}_{i}') for k in ('Index', 'Middle', 'Ring', 'Pinky') for i in (1, 2)
-                           if f'{side}_{k}_{i}' in names]
-                for j in fingers:
-                    R[f, j] = _about(axis, np.radians(GRIP[clip]) * (np.sin(np.pi * f / (n - 1)) ** 0.5 if not loop else 1))
+            if clip == 'run':
+                for side, fit in legs.items():
+                    _straight_leg(R[f], names, side, fit, pose, turn)
+            for side in 'LR':
+                _close_hand(R[f], names, positions, side,
+                            GRIP[clip] * (np.sin(np.pi * f / (n - 1)) ** 0.5 if not loop else 1))
             if spin:
                 R[f, root] = turn @ _euler((spin, 0, 0)) @ turn @ R[f, root]
             P = skin(V, idx, w, positions, parents, R[f], np.zeros(3))

@@ -177,6 +177,50 @@ class Tools(unittest.TestCase):
         self.assertAlmostEqual(share(2)[70], .45, places=2)  # half way in the joint itself
         self.assertAlmostEqual(share(3)[34], .9, places=4)
 
+    def test_running_feet_point_ahead_and_fists_close(self):
+        from hy3dgen.rigging.motions import _close_hand, _leg_fit, _straight_leg, run_pose, world_transforms
+        names, parents, pos = ['Hips'], [-1], [[0, 1, 0]]
+
+        def add(name, parent, p):
+            names.append(name)
+            parents.append(names.index(parent))
+            pos.append(p)
+        for side, s in (('L', 1), ('R', -1)):
+            add(f'{side}_UpperLeg', 'Hips', [.13 * s, .95, 0])
+            add(f'{side}_LowerLeg', f'{side}_UpperLeg', [.16 * s, .5, 0])
+            add(f'{side}_Foot', f'{side}_LowerLeg', [.22 * s, .08, 0])
+            add(f'{side}_Hand', 'Hips', [.5 * s, 1, 0])
+            for f, z in (('Index', .03), ('Middle', .01), ('Ring', -.01), ('Pinky', -.03)):
+                for part, y in (('1', .92), ('2', .88), ('end', .84)):
+                    add(f'{side}_{f}_{part}', f'{side}_Hand' if part == '1' else names[-1], [.5 * s, y, z])
+            for part, p in (('1', [.46 * s, .97, .04]), ('2', [.45 * s, .94, .05]), ('end', [.44 * s, .91, .06])):
+                add(f'{side}_Thumb_{part}', f'{side}_Hand' if part == '1' else names[-1], p)
+        pos = np.array(pos, float)
+        rng = np.random.default_rng(0)
+        for side, s in (('L', 1), ('R', -1)):
+            foot = names.index(f'{side}_Foot')
+            along = rng.uniform(-.05, .2, 400)  # the toes point 20 degrees outwards and spread
+            wide = rng.uniform(-1, 1, 400) * (.03 + .2 * np.clip(along, 0, 1))
+            a = np.radians(20) * s
+            V = np.c_[wide * np.cos(a) + along * np.sin(a) + .22 * s, rng.uniform(0, .05, 400),
+                      along * np.cos(a) - wide * np.sin(a)]
+            fit = _leg_fit(V, np.full((400, 1), foot), np.ones((400, 1)), names, parents, pos, side)
+            self.assertAlmostEqual(np.degrees(fit[2]) * s, -20, delta=3)
+            for t in (0, .2, .45, .7):
+                pose = run_pose(t)[0]
+                R = np.tile(np.eye(3), (len(names), 1, 1))
+                _straight_leg(R, names, side, fit, pose, np.eye(3))
+                _close_hand(R, names, pos, side, 88)
+                G, T = world_transforms(pos, parents, R, np.zeros(3))
+                toes = G[foot] @ [np.sin(a), 0, np.cos(a)]
+                self.assertLess(abs(toes[0]), .06)
+                self.assertLess(T[foot][0] * s, .13)  # under the body, not out to the side
+                hand = names.index(f'{side}_Hand')
+                for f in ('Index', 'Middle', 'Ring', 'Pinky'):
+                    root, tip = T[names.index(f'{side}_{f}_1')], T[names.index(f'{side}_{f}_end')]
+                    self.assertLess(np.linalg.norm(tip - T[hand]), np.linalg.norm(root - T[hand]) + .02)
+                    self.assertGreater((root - tip)[0] * s, .02)  # into the palm
+
     def test_arm_fused_to_chest_keeps_its_line(self):
         from hy3dgen.rigging.skeleton import _straighten_fused_top
         y = np.arange(0.5, 0.0, -0.01)

@@ -221,8 +221,9 @@ class AutoRigger:
             n_isl = _adopt_island_weights(wv, wf, idx, w, cutm, arm_side)
             skin_info['cut_islands_reweighted'] = n_isl
         if skeleton.rig_type == 'humanoid':
-            from .skinning import tighten_hinges
+            from .skinning import tighten_fingers, tighten_hinges
             new_idx, new_w = tighten_hinges(wv, skeleton, np.asarray(torch.as_tensor(idx).cpu()), np.asarray(torch.as_tensor(w).cpu()))
+            new_idx, new_w = tighten_fingers(wv, skeleton, new_idx, new_w)
             idx, w = (torch.as_tensor(n).to(o) if torch.is_tensor(o) else n.astype(o.dtype)
                       for n, o in ((new_idx, idx), (new_w, w)))
         timings['skin_weights'] = time.time() - t

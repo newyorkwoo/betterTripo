@@ -415,6 +415,8 @@ def add_mitten_fingers(skeleton, V, F):
                 chains = [joints_of(p, cut, t) for p in four]
                 if all(c is not None for c in chains):
                     chains.sort(key=lambda c: np.linalg.norm(c[0] - new[f'{side}_Thumb'][0]))
+                    # fingers part well below the knuckles: the free end is a bit over half the length of a finger
+                    chains = [(a + 0.55 * (a - b), a + 0.1 * (b - a), b) for a, _, b in chains]
                     single[side] = {f'{side}_{n}': c for n, c in zip(('Index', 'Middle', 'Ring', 'Pinky'), chains)}
                 break
     separate = len(single) == 2

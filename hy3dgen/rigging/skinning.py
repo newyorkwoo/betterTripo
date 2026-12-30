@@ -643,3 +643,53 @@ def tighten_hinges(vertices, skeleton, idx, w):
     new = np.argsort(-full, 1, kind='stable')[:, :k]
     top = np.take_along_axis(full, new, 1)
     return new.astype(idx.dtype), (top / np.maximum(top.sum(1, keepdims=True), 1e-9)).astype(np.float32)
+
+
+FINGERS = ('Thumb', 'Index', 'Middle', 'Ring', 'Pinky')
+
+
+def tighten_fingers(vertices, skeleton, idx, w):
+    """Give every finger to its own chain, or a closing hand drags the neighbours and half the palm along.
+
+    Only what already follows the hand is shared out anew, and only on hands with five modelled fingers.
+    """
+    V, w = np.asarray(vertices, float), np.asarray(w, float)
+    names, pos = list(skeleton.names), np.asarray(skeleton.positions, float)
+    H, k = float(np.ptp(V[:, 1])), idx.shape[1]
+    full = np.zeros((len(V), len(names)))
+    np.add.at(full, (np.arange(len(V))[:, None], idx), w)
+
+    def step(x):
+        x = np.clip(x, 0, 1)
+        return x * x * (3 - 2 * x)
+
+    for side in 'LR':
+        if not all(f'{side}_{f}_{e}' in names for f in FINGERS for e in ('1', '2', 'end')):
+            continue
+        hand = names.index(f'{side}_Hand')
+        group = list(skeleton.subtree(hand))
+        total = full[:, group].sum(1)
+        on = np.nonzero(total > 1e-6)[0]
+        dist, first, second = [], [], []
+        for f in FINGERS:
+            a, m, b = (pos[names.index(f'{side}_{f}_{e}')] for e in ('1', '2', 'end'))
+            u = (b - a) / max(np.linalg.norm(b - a), 1e-9)
+            t = (V[on] - a) @ u
+            dist.append(np.linalg.norm(V[on] - a - np.clip(t, 0, np.linalg.norm(b - a))[:, None] * u, axis=1) / H)
+            half = 0.008 if f == 'Thumb' else 0.005
+            first.append(step((t / H / half + 1) / 2))
+            second.append(step(((V[on] - m) @ u / H / half + 1) / 2))
+        dist, first, second = map(np.array, (dist, first, second))
+        near, row = dist.argmin(0), np.arange(len(on))
+        reach = np.where(near == 0, 0.02, 0.016)
+        s1 = first[near, row] * step((reach - dist[near, row]) / 0.005 + 1)
+        s2 = second[near, row]
+        full[np.ix_(on, group)] = 0
+        full[on, hand] = total[on] * (1 - s1)
+        for j, f in enumerate(FINGERS):
+            q = near == j
+            full[on[q], names.index(f'{side}_{f}_1')] = (total[on] * s1 * (1 - s2))[q]
+            full[on[q], names.index(f'{side}_{f}_2')] = (total[on] * s1 * s2)[q]
+    new = np.argsort(-full, 1, kind='stable')[:, :k]
+    top = np.take_along_axis(full, new, 1)
+    return new.astype(idx.dtype), (top / np.maximum(top.sum(1, keepdims=True), 1e-9)).astype(np.float32)
