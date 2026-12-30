@@ -176,6 +176,27 @@ class Drawing(unittest.TestCase):
         self.assertLessEqual(abs(int(out[60, 3, 0]) - 128), 1)
         np.testing.assert_array_equal(out[25, 38], rgb[25, 38])
 
+    def test_the_front_picture_leaves_the_side_of_the_head_alone(self):
+        from hy3dgen.texgen.utils.front_projection import _side_of_head
+        c = np.zeros(3, np.float32)
+        v = np.array([[.7, .3, -.8], [.3, 0, -.05], [.7, .3, -.8], [.7, -2, -.8]], np.float32)
+        n = np.array([[1, 0, 0], [.3, 0, .95], [.1, 0, .99], [1, 0, 0]], np.float32)
+        # hair beside the headphones; the face; the same place facing forward; an arm far below
+        np.testing.assert_allclose(_side_of_head(v, n, c, 1.0), [1, 0, 0, 0], atol=1e-6)
+
+    def test_knee_sits_at_the_knee_cap(self):
+        from hy3dgen.rigging.skeleton import _knee_height
+        y, a = np.meshgrid(np.linspace(0, 1, 401), np.linspace(0, 2 * np.pi, 48, endpoint=False))
+        y, a = y.ravel(), a.ravel()
+
+        def leg(cap, waist):
+            wide = 0.08 - waist * np.exp(-((y - 0.62) / 0.06) ** 2)
+            deep = 0.08 + cap * np.exp(-((y - 0.64) / 0.04) ** 2) * (np.cos(a) > 0) + 0.08 * (y < 0.04) * (np.cos(a) > 0)
+            return np.c_[wide * np.sin(a), y, deep * np.cos(a)]
+        ankle = np.array([0, 0.1, 0])
+        self.assertAlmostEqual(_knee_height(leg(0.03, 0.02), 0, 1, 2, 0, 2, ankle), 0.64, delta=0.03)
+        self.assertAlmostEqual(_knee_height(leg(0, 0), 0, 1, 2, 0, 2, ankle), 0.58, delta=1e-6)  # nothing to see
+
 
 if __name__ == '__main__':
     unittest.main()

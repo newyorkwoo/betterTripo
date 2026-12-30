@@ -422,6 +422,34 @@ def _along(polyline, frac):
     return polyline[i] + w * (polyline[i + 1] - polyline[i])
 
 
+def _knee_height(leg, y0, top, H, lat, dep, ankle):
+    """Height of the knee: where the knee cap stands out most, close to the narrowest place of the leg.
+    A straight tube shows neither and gets the usual proportion."""
+    usual = y0 + 0.58 * (top - y0)
+    ys = np.linspace(y0 + 0.44 * (top - y0), y0 + 0.76 * (top - y0), 33)
+    width, front = np.full(len(ys), np.nan), np.full(len(ys), np.nan)
+    foot = leg[(leg[:, UP] < ankle[UP])]
+    ahead = np.sign(np.ptp(foot[:, dep]) and (np.percentile(foot[:, dep], 98) + np.percentile(foot[:, dep], 2)
+                                              - 2 * ankle[dep])) if len(foot) else 0
+    for k, y in enumerate(ys):
+        s = leg[np.abs(leg[:, UP] - y) < 0.008 * H]
+        if len(s) >= 12:
+            width[k] = np.subtract(*np.percentile(s[:, lat], [97, 3]))
+            front[k] = np.percentile(ahead * s[:, dep], 97)
+    if np.isnan(width).any():
+        return usual
+    k = int(width.argmin())
+    if not 2 <= k <= len(ys) - 3 or min(width[:k].max(), width[k + 1:].max()) < 1.05 * width[k]:
+        return usual
+    smooth = lambda a: np.convolve(np.pad(a, 1, mode='edge'), [0.25, 0.5, 0.25], 'valid')
+    bulge = front - np.interp(ys, ys[[0, -1]], front[[0, -1]])  # against the line from shin to thigh
+    bulge = smooth(bulge)
+    b = int(bulge.argmax())
+    if ahead and bulge[b] > 0.004 * H and abs(ys[b] - ys[k]) < 0.05 * H:
+        return float(ys[b])
+    return float(ys[k])
+
+
 def build_humanoid_skeleton(vertices: np.ndarray, include_fingers: bool = True, faces: np.ndarray = None) -> Skeleton:
     """Fit a humanoid skeleton (24 core joints, or 54 with 5-finger hands) to a standing character.
 
@@ -598,7 +626,7 @@ def build_humanoid_skeleton(vertices: np.ndarray, include_fingers: bool = True, 
             line, sh = good
             clav[dep] = 0.65 * chest[dep] + 0.35 * sh[dep]
             poly = np.vstack([sh[None], line])
-            joints.update({f'{side}_Shoulder': clav, f'{side}_UpperArm': sh, f'{side}_LowerArm': _along(poly, 0.36),
+            joints.update({f'{side}_Shoulder': clav, f'{side}_UpperArm': sh, f'{side}_LowerArm': _along(poly, 0.37),
                            f'{side}_Hand': _along(poly, 0.78), f'{side}_Hand_end': poly[-1]})
             meta['arm_mode'][side] = 'sections'
             continue
@@ -608,7 +636,7 @@ def build_humanoid_skeleton(vertices: np.ndarray, include_fingers: bool = True, 
             line, sh = _straighten_fused_top(line, sh, lat, dep, H)
             clav[dep] = 0.65 * chest[dep] + 0.35 * sh[dep]
             poly = np.vstack([sh[None], line])
-            el, wr, tip = _along(poly, 0.36), _along(poly, 0.78), poly[-1]
+            el, wr, tip = _along(poly, 0.37), _along(poly, 0.78), poly[-1]
             meta['arm_mode'][side] = 'traced'
         else:
             d = tip - sh
@@ -648,7 +676,7 @@ def build_humanoid_skeleton(vertices: np.ndarray, include_fingers: bool = True, 
         ank = leg_point(y0 + 0.05 * H)
         ul = leg_point(crotch - 0.03 * H, ref_lat=ank[lat], max_rad=0.09)
         ul[UP] = crotch + 0.015 * H
-        kn = leg_point(y0 + 0.53 * (ul[UP] - y0), ref_lat=0.5 * (ul[lat] + ank[lat]), max_rad=0.09)
+        kn = leg_point(_knee_height(leg_pts, y0, ul[UP], H, lat, dep, ank), ref_lat=0.5 * (ul[lat] + ank[lat]), max_rad=0.09)
         foot = _slab(leg_pts, UP, y0 + 0.02 * H, 0.02 * H)
         foot = foot[np.abs(foot[:, lat] - ank[lat]) < 0.1 * H]
         toe = ank.copy()
@@ -662,6 +690,18 @@ def build_humanoid_skeleton(vertices: np.ndarray, include_fingers: bool = True, 
         else:
             toe[dep] += 0.06 * H
         joints.update({f'{side}_UpperLeg': ul, f'{side}_LowerLeg': kn, f'{side}_Foot': ank, f'{side}_Toe_end': toe})
+
+    # both knees at one height, in the middle of the leg there (more vertices on one side must not pull them)
+    kl, kr = joints['L_LowerLeg'], joints['R_LowerLeg']
+    if abs(kl[UP] - kr[UP]) < 0.04 * H:
+        for side, sgn in (('L', 1.0), ('R', -1.0)):
+            kn = joints[f'{side}_LowerLeg']
+            kn[UP] = 0.5 * (kl[UP] + kr[UP]) if side == 'L' else kl[UP]
+            s = _slab(V[(sgn * (V[:, lat] - c_lat) > 0)], UP, kn[UP], 0.01 * H)
+            s = s[np.abs(s[:, lat] - kn[lat]) < 0.09 * H]
+            if len(s) >= 12:
+                lo, hi = np.percentile(s, [2, 98], axis=0)
+                kn[lat], kn[dep] = 0.5 * (lo[lat] + hi[lat]), 0.5 * (lo[dep] + hi[dep])
 
     joint_defs = list(HUMANOID_JOINTS)
     seg_defs = list(HUMANOID_SEGMENTS)

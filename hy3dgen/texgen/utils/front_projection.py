@@ -148,13 +148,20 @@ def project_views_onto_mesh(mesh, views, strength: float = 1.0):
         if views.get(view) is not None:
             mesh = project_front_image_onto_mesh(mesh, views[view], strength=strength, view=view,
                                                  covered=covered, spare_face=view in ('left', 'right')
-                                                 and views.get('front') is not None)
+                                                 and views.get('front') is not None,
+                                                 sides=views.get('left') is not None and views.get('right') is not None)
     if covered is not None:
+        # Around the headphones hair turns away steeply from the side pictures; they still know it best.
+        for view in ('left', 'right'):
+            if views.get('front') is not None and views.get(view) is not None:
+                mesh = project_front_image_onto_mesh(mesh, views[view], strength=strength, view=view, covered=covered,
+                                                     spare_face=True, normal_min=0.12, normal_full=0.3, rest_only=True)
         # Slopes too steep for a clean print (the top of the chest) still show the right part of the drawing, only
         # stretched. That beats guessing a colour.
         if views.get('front') is not None:
             mesh = project_front_image_onto_mesh(mesh, views['front'], strength=strength, covered=covered,
-                                                 normal_min=0.18, normal_full=0.35, rest_only=True)
+                                                 normal_min=0.18, normal_full=0.35, rest_only=True,
+                                                 sides=views.get('left') is not None and views.get('right') is not None)
     if covered is not None and strength >= 1 and views.get('front') is not None and views.get('back') is not None:
         from ...surface_inpaint import surface_inpaint
         faces = np.asarray(mesh.faces)
@@ -169,6 +176,18 @@ def _beside_head(verts, centre, rad):
     """1 on what stands out sideways from the head (ear, headphones), 0 on face, cheek and hair cap."""
     out = np.clip((np.abs(verts[:, 0] - centre[0]) / rad - 0.70) / 0.08, 0, 1)
     return out * np.clip((centre[2] - 0.45 * rad - verts[:, 2]) / (0.1 * rad), 0, 1)
+
+
+def _side_of_head(verts, normals, centre, rad):
+    """1 where the head has turned to the side behind the temples: hair and headphones as the side picture shows
+    them. The front picture only has their edge there and smears it over the hair."""
+    above = np.clip(((verts[:, 1] - centre[1]) / rad - 0.15) / 0.2, 0, 1)  # the eye ends, only hair is left
+    below = np.clip((centre[1] - verts[:, 1]) / rad / 0.15, 0, 1)  # the locks beside the cheek belong to the front
+    back = np.clip(((centre[2] - verts[:, 2]) / rad - 0.32 + 0.12 * above - 0.2 * below) / 0.1, 0, 1)
+    turned = np.clip((np.abs(normals[:, 0]) - 0.5) / 0.2, 0, 1)
+    x, y, z = ((verts - centre) / rad).T
+    low = np.where(z < -1.15, -0.65, -0.3)  # hair at the back reaches further down before the shoulders begin
+    return back * turned * np.clip((1.35 - y) / 0.1, 0, 1) * np.clip((y - low) / 0.08, 0, 1) * (np.abs(x) > 0.35)
 
 
 def _vertex_weights(verts, faces, nz, vis, normal_min, normal_full, close_rings=2, min_area=2e-4):
@@ -263,6 +282,17 @@ def _under_jaw(verts, faces, normals, region):
     return under[inv], under[inv] | ((ring | on)[inv] & (y < chin + 0.12) & (y > chin - 0.1) & (z > -1.0))
 
 
+def _neck_sides(verts, normals, region):
+    """The nooks beside the neck, between collar and jaw, which hair and collar hide in every picture."""
+    (cx, cy, cz), rad = region
+    x, y, z = (verts - np.array([cx, cy, cz], np.float32)).T / rad
+    front = (np.abs(x) < 0.1) & (y < -0.75) & (y > -1.0) & (normals[:, 2] > 0.5)
+    if not front.any():
+        return np.zeros(len(verts), bool)
+    z = z - np.median(z[front])
+    return (np.abs(x) > 0.12) & (np.abs(x) < 0.33) & (y < -0.56) & (y > -0.71) & (np.abs(z + 0.06) < 0.16)
+
+
 def _behind_edge(depth, solid, height_px, margin, gap):
     """Pixels that lie just behind the edge of something nearer (the thigh around a hanging hand).
 
@@ -289,6 +319,7 @@ def project_front_image_onto_mesh(
     covered: np.ndarray = None,
     spare_face: bool = False,
     rest_only: bool = False,
+    sides: bool = False,
 ):
     """Project ``image`` orthogonally onto the UV texels of ``mesh`` that face the given view.
 
@@ -296,6 +327,7 @@ def project_front_image_onto_mesh(
     character's own left side, so the face points to the left edge of the picture.
     ``spare_face`` keeps a side picture off the face, where its eye would land next to the one drawn in front.
     ``covered`` (height x width) collects how much of every texel is artwork.
+    ``sides`` tells the front picture that side pictures came before it and keep the sides of the head.
     ``rest_only`` leaves every texel alone that ``covered`` already counts as artwork.
 
     Uses Lanczos upscaling, gentle unsharp masking, and true bilinear sampling so
@@ -380,6 +412,13 @@ def project_front_image_onto_mesh(
                 # ... but not over the piece on the ear: the side picture has been fitted to that.
                 around = around * (1 - _beside_head(verts, *region))
                 w_v = np.maximum(w_v, around * vis_v * np.clip((vnorms[:, 2] - 0.3) / 0.2, 0, 1))
+                if sides:
+                    w_v = w_v * (1 - _side_of_head(verts, vnorms, *region))
+                    # The lower edge of the headphones falls on the hair behind them.
+                    p = (verts - region[0]) / rad
+                    w_v = w_v * ~((np.abs(p[:, 0]) > 0.45) & (p[:, 2] < -0.8) & (p[:, 1] < 0.05) & (p[:, 1] > -0.3))
+                    # Headphones and antennas are a few pixels wide in front: what misses them prints hair on them.
+                    w_v = w_v * (1 - _beside_head(verts, *region) * np.clip((verts[:, 1] - cy) / rad / 0.1 + 2.5, 0, 1))
         if spare_face:
             from ...face_focus import face_region
             own = np.asarray(mesh.vertices, dtype=np.float32)
@@ -389,7 +428,13 @@ def project_front_image_onto_mesh(
                 head = np.clip((1.5 - np.linalg.norm(own - c, axis=1) / rad) / 0.2, 0, 1)
                 ahead = np.maximum(np.clip((own[:, 2] - c[2] + 0.75 * rad) / (0.15 * rad), 0, 1),
                                    np.clip((np.asarray(mesh.vertex_normals)[:, 2] - 0.15) / 0.2, 0, 1))
+                ahead = ahead * (1 - _side_of_head(own, np.asarray(mesh.vertex_normals, np.float32), c, rad))
                 w_v = w_v * (1 - head * ahead * (1 - _beside_head(own, c, rad)))
+                if rest_only:
+                    p = (own - c) / rad
+                    w_v = w_v * (np.linalg.norm(p + [0, 0, 0.5], axis=1) < 1.45) * (p[:, 1] > -0.2) * (p[:, 2] < -0.45)
+            elif rest_only:
+                w_v = w_v * 0
         height = max(ymax - ymin, 1e-6)
         # side pictures are fitted loosely (an arm can hang a few percent off), front and back lie much closer
         shadow = _behind_edge(z_front.astype(np.float32), f_front > 0, z_res,
@@ -414,6 +459,14 @@ def project_front_image_onto_mesh(
         ink = ((depth_in < 0.006 * oh) & (cv2.dilate(depth_in, np.ones((k, k), np.uint8)) > 0.011 * oh)).astype(np.float32)
         rim = _bilinear_sample(ink, u_img_v * (ow - 1), v_img_v * (oh - 1)) > 0.5
         w_v = np.where(rim & (vnorms[:, 2] < 0.6), 0.0, w_v)
+        if rest_only and view == 'front' and region is not None:
+            # Take the collar from the middle of the neck, below the shade of the chin.
+            neck = _neck_sides(verts, vnorms, region) & ~jaw_rim
+            w_v = np.where(neck, 1.0, w_v)
+            mid, reach = (region[0][0] - xmin) / max(xmax - xmin, 1e-6), 0.16 * region[1] / max(xmax - xmin, 1e-6)
+            low = (ymax - region[0][1] + 0.88 * region[1]) / height
+            v_img_v = np.where(neck, np.maximum(v_img_v, low), v_img_v).astype(np.float32)
+            u_img_v = np.where(neck, mid + np.clip(u_img_v - mid, -reach, reach), u_img_v).astype(np.float32)
         if jaw is not None and jaw.any():  # painted with the skin just above the edge of the chin
             w_v = np.where(jaw_rim, 1.0, w_v)
             v_img_v = np.where(jaw, v_img_v - 0.08 * region[1] / height, v_img_v).astype(np.float32)
