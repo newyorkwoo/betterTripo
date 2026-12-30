@@ -798,6 +798,29 @@ def split_parts(low, labels, label_names):
     return parts
 
 
+def save_blend(file, arm):
+    """A file to open and press play in: textures inside it (they lie in a temporary folder), shown in the
+    viewport, and one clip at a time. All clips stay as tracks; the exports that follow need them unmuted."""
+    for img in bpy.data.images:
+        if img.users and not img.packed_file and os.path.exists(bpy.path.abspath(img.filepath)):
+            img.pack()
+    for screen in bpy.data.screens:
+        for area in screen.areas:
+            if area.type == 'VIEW_3D':
+                area.spaces.active.shading.type = 'MATERIAL'
+    tracks = list(arm.animation_data.nla_tracks)
+    first = next((t for t in tracks if t.name == 'run'), tracks[0])
+    scene = bpy.context.scene
+    frames = scene.frame_start, scene.frame_end
+    for t in tracks:
+        t.mute = t != first
+    scene.frame_start, scene.frame_end = (int(round(v)) for v in first.strips[0].action.frame_range)
+    bpy.ops.wm.save_as_mainfile(filepath=file, check_existing=False)
+    for t in tracks:
+        t.mute = False
+    scene.frame_start, scene.frame_end = frames
+
+
 def stage_export():
     bpy.ops.wm.open_mainfile(filepath=path('work.blend'))
     bpy.data.objects.remove(bpy.data.objects['high'])
@@ -849,7 +872,7 @@ def stage_export():
         clips = add_clips(arm, names, rig)
         export_glb(target('model_rigged.glb'), objs, animations=bool(clips))
         if clips:
-            bpy.ops.wm.save_as_mainfile(filepath=target('model_animated.blend'), check_existing=False)
+            save_blend(target('model_animated.blend'), arm)
     if 'fbx' in formats:
         activate(objs[0], *objs[1:])
         bpy.ops.export_scene.fbx(filepath=target('model.fbx'), use_selection=True, add_leaf_bones=False,
