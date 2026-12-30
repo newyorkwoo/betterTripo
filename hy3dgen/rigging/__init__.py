@@ -176,6 +176,7 @@ class AutoRigger:
                 mitten = add_mitten_fingers(skeleton, wv, wf)
                 if mitten is not None:
                     skeleton = mitten
+                    fingers_dropped = not mitten.meta['include_fingers']
         else:
             skeleton = SKELETON_BUILDERS[rig_type](wv)
         moved = fix_joints_inside(skeleton, Vt, Ft)
@@ -219,6 +220,11 @@ class AutoRigger:
         if cutm is not None and cutm.any():
             n_isl = _adopt_island_weights(wv, wf, idx, w, cutm, arm_side)
             skin_info['cut_islands_reweighted'] = n_isl
+        if skeleton.rig_type == 'humanoid':
+            from .skinning import tighten_hinges
+            new_idx, new_w = tighten_hinges(wv, skeleton, np.asarray(torch.as_tensor(idx).cpu()), np.asarray(torch.as_tensor(w).cpu()))
+            idx, w = (torch.as_tensor(n).to(o) if torch.is_tensor(o) else n.astype(o.dtype)
+                      for n, o in ((new_idx, idx), (new_w, w)))
         timings['skin_weights'] = time.time() - t
 
         t = time.time()

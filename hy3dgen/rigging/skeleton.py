@@ -338,7 +338,8 @@ def add_mitten_fingers(skeleton, V, F):
     """Two joints for the thumb and two for the fused fingers, for hands whose fingers are one lump.
 
     The hand is cut across at rising distance from the wrist; where it falls into two pieces, the shorter
-    one is the thumb. Returns the extended skeleton, or None when a hand has no separate thumb.
+    one is the thumb. Where the rest falls into four pieces further out, on both hands, every finger gets its
+    own two joints. Returns the extended skeleton, or None when a hand has no separate thumb.
     """
     from scipy.sparse import coo_matrix
     from scipy.sparse.csgraph import connected_components
@@ -355,7 +356,17 @@ def add_mitten_fingers(skeleton, V, F):
             break
         V, F = subdivide(V, F)
     e = np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]])
-    new = {}
+    new, single = {}, {}
+
+    def joints_of(p, level, t):
+        low = p[t[p] < level + 0.35 * (t[p].max() - level)]
+        top = p[t[p] > t[p].max() - 0.15 * (t[p].max() - level)]
+        if len(low) < 3 or not len(top):
+            return None  # too coarse to tell
+        a, b = 0.5 * (V[low].min(0) + V[low].max(0)), V[top].mean(0)
+        root = a + (a - b) * 0.15
+        return root, 0.5 * (root + b), b
+
     for side in 'LR':
         wr, tip = (skeleton.positions[skeleton.index(f'{side}_{n}')] for n in ('Hand', 'Hand_end'))
         length = np.linalg.norm(tip - wr)
@@ -387,13 +398,29 @@ def add_mitten_fingers(skeleton, V, F):
             return None
         level, parts = found
         for name, p in zip(('Thumb', 'Middle'), parts):
-            low = p[t[p] < level + 0.35 * (t[p].max() - level)]
-            top = p[t[p] > t[p].max() - 0.15 * (t[p].max() - level)]
-            if len(low) < 3 or not len(top):
-                return None  # too coarse to tell
-            a, b = 0.5 * (V[low].min(0) + V[low].max(0)), V[top].mean(0)
-            root = a + (a - b) * 0.15
-            new[f'{side}_{name}'] = root, 0.5 * (root + b), b
+            got = joints_of(p, level, t)
+            if got is None:
+                return None
+            new[f'{side}_{name}'] = got
+        rest = np.zeros(len(V), bool)
+        rest[parts[1]] = True
+        for cut in np.linspace(level, t[parts[1]].max(), 40)[1:-3]:
+            m = rest & (t > cut)
+            k = e[m[e].all(1)]
+            lab = connected_components(coo_matrix((np.ones(len(k)), k.T), (len(V), len(V))), directed=False)[1]
+            size = np.bincount(lab[m], minlength=1)
+            four = [np.nonzero(m & (lab == c))[0] for c in np.nonzero(size >= 6)[0]]
+            four = [p for p in four if np.ptp(t[p]) > 0.012 * H]
+            if len(four) == 4:
+                chains = [joints_of(p, cut, t) for p in four]
+                if all(c is not None for c in chains):
+                    chains.sort(key=lambda c: np.linalg.norm(c[0] - new[f'{side}_Thumb'][0]))
+                    single[side] = {f'{side}_{n}': c for n, c in zip(('Index', 'Middle', 'Ring', 'Pinky'), chains)}
+                break
+    separate = len(single) == 2
+    if separate:
+        for side in 'LR':
+            new.update(single[side])
     names, parents, ends = list(skeleton.names), list(skeleton.parents), list(skeleton.is_end)
     pos, segs = list(skeleton.positions), list(skeleton.segments)
     palms = [names.index(f'{side}_Hand') for side in 'LR']
@@ -410,7 +437,7 @@ def add_mitten_fingers(skeleton, V, F):
                 segs.append((up, len(names) - 1))
             up = len(names) - 1
     return Skeleton(names, parents, np.array(pos), ends, segs, rig_type=skeleton.rig_type,
-                    meta={**skeleton.meta, 'mitten': True})
+                    meta={**skeleton.meta, 'mitten': not separate, 'include_fingers': separate})
 
 
 def _along(polyline, frac):

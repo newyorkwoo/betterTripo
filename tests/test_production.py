@@ -128,6 +128,55 @@ class Tools(unittest.TestCase):
         beside = add_mitten_fingers(sk, V, F)
         np.testing.assert_allclose(beside.positions, out.positions, atol=0.01)
 
+    def test_open_hand_gets_five_finger_chains(self):
+        from hy3dgen.rigging.skeleton import Skeleton, add_mitten_fingers
+        from skimage.measure import marching_cubes
+        h = 0.004
+        grid = np.stack(np.meshgrid(np.arange(-.05, .05, h), np.arange(.22, .6, h), np.arange(-.08, .14, h),
+                                    indexing='ij'), -1)
+
+        def rod(a, b, r):
+            a, b = np.array(a), np.array(b)
+            t = np.clip(((grid - a) @ (b - a)) / ((b - a) @ (b - a)), 0, 1)
+            return np.linalg.norm(grid - a - t[..., None] * (b - a), axis=-1) - r
+        depth = {'Index': .045, 'Middle': .015, 'Ring': -.015, 'Pinky': -.045}
+        sdf = np.minimum.reduce([rod([0, .55, 0], [0, .42, 0], .03), rod([0, .42, -.045], [0, .42, .045], .02),
+                                 rod([0, .5, 0], [0, .44, .1], .012)]
+                                + [rod([0, .42, z], [0, .28, z], .009) for z in depth.values()])
+        verts, faces, _, _ = marching_cubes(sdf, 0)
+        V, F, n, names, pos = [], [], 0, ['Hips'], [[0, 1., 0]]
+        for s, k in ((1, 'L'), (-1, 'R')):
+            V.append(verts * h + grid[0, 0, 0] + [s * .5, 0, 0])
+            F.append(faces + n)
+            n += len(verts)
+            names += [f'{k}_Hand', f'{k}_Hand_end']
+            pos += [[s * .5, .54, 0], [s * .5, .27, 0]]
+        sk = Skeleton(names, [-1, 0, 1, 0, 3], np.array(pos), [False, False, True, False, True], [(1, 2), (3, 4)],
+                      rig_type='humanoid', meta={'height': 2.0})
+        out = add_mitten_fingers(sk, np.concatenate(V), np.concatenate(F))
+        self.assertTrue(out.meta['include_fingers'])
+        for side in 'LR':
+            for name, z in depth.items():
+                for part in ('1', '2', 'end'):
+                    self.assertLess(abs(out.positions[out.index(f'{side}_{name}_{part}')][2] - z), 0.01)
+
+    def test_elbow_bends_at_the_joint_only(self):
+        from hy3dgen.rigging.skeleton import Skeleton
+        from hy3dgen.rigging.skinning import tighten_hinges
+        names = ['Hips', 'L_UpperArm', 'L_LowerArm', 'L_Hand', 'L_Hand_end']
+        sk = Skeleton(names, [-1, 0, 1, 2, 3], np.array([[0, 0, 0], [0, 1, 0], [0, .7, 0], [0, .4, 0], [0, .2, 0.]]),
+                      [False] * 4 + [True], [], rig_type='humanoid', meta={})
+        V = np.array([[0, y, 0] for y in np.linspace(0, 2, 201)])
+        idx, w = np.tile([1, 2, 0, 3], (201, 1)), np.tile([.45, .45, .1, 0], (201, 1))
+        i, out = tighten_hinges(V, sk, idx, w)
+        share = lambda j: (out * (i == j)).sum(1)
+        np.testing.assert_allclose(out.sum(1), 1, atol=1e-5)
+        np.testing.assert_allclose(share(0), .1, atol=1e-5)  # other bones keep their part
+        self.assertAlmostEqual(share(1)[78], .9, places=4)   # a little above the elbow: upper arm only
+        self.assertAlmostEqual(share(2)[62], .9, places=4)
+        self.assertAlmostEqual(share(2)[70], .45, places=2)  # half way in the joint itself
+        self.assertAlmostEqual(share(3)[34], .9, places=4)
+
     def test_arm_fused_to_chest_keeps_its_line(self):
         from hy3dgen.rigging.skeleton import _straighten_fused_top
         y = np.arange(0.5, 0.0, -0.01)

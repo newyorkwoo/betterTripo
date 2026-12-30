@@ -602,3 +602,44 @@ def winding_number(points: torch.Tensor, verts: torch.Tensor, faces: torch.Tenso
         den = la * lb * lc + (a * b).sum(-1) * lc + (b * c).sum(-1) * la + (c * a).sum(-1) * lb
         total += 2.0 * torch.atan2(det, den).sum(1)
     return total / (4.0 * math.pi)
+
+
+# (joint, half the width of the bend as a share of the height)
+HINGES = (('LowerArm', 0.022), ('Hand', 0.014), ('LowerLeg', 0.03))
+
+
+def tighten_hinges(vertices, skeleton, idx, w):
+    """Let elbows, wrists and knees bend at the joint only.
+
+    The smooth weights spread a bend over half the limb, so it curves like a hose. Here the share between the bone
+    above a hinge and everything below it depends on nothing but the distance from the hinge. Weights of other bones
+    stay as they are. Returns new ``(idx, w)`` with the same number of influences.
+    """
+    V, w = np.asarray(vertices, float), np.asarray(w, float)
+    names, pos = list(skeleton.names), np.asarray(skeleton.positions, float)
+    H, k = float(np.ptp(V[:, 1])), idx.shape[1]
+    full = np.zeros((len(V), len(names)))
+    np.add.at(full, (np.arange(len(V))[:, None], idx), w)
+    for side in 'LR':
+        for name, half in HINGES:
+            if f'{side}_{name}' not in names:
+                continue
+            j = names.index(f'{side}_{name}')
+            up, below = skeleton.parents[j], list(skeleton.subtree(j))
+            kids = skeleton.children(j)
+            if up < 0 or not kids:
+                continue
+            a, b = pos[j] - pos[up], pos[kids].mean(0) - pos[j]
+            across = a / max(np.linalg.norm(a), 1e-9) + b / max(np.linalg.norm(b), 1e-9)
+            across /= max(np.linalg.norm(across), 1e-9)
+            t = np.clip(((V - pos[j]) @ across / (half * H) + 1) / 2, 0, 1)
+            t = t * t * (3 - 2 * t)
+            lower, total = full[:, below].sum(1), full[:, below].sum(1) + full[:, up]
+            on = total > 1e-6
+            scale = np.where(lower > 1e-6, t * total / np.maximum(lower, 1e-6), 0)
+            full[:, below] = np.where(on[:, None], full[:, below] * scale[:, None], full[:, below])
+            full[:, j] += np.where(on & (lower <= 1e-6), t * total, 0)
+            full[:, up] = np.where(on, (1 - t) * total, full[:, up])
+    new = np.argsort(-full, 1, kind='stable')[:, :k]
+    top = np.take_along_axis(full, new, 1)
+    return new.astype(idx.dtype), (top / np.maximum(top.sum(1, keepdims=True), 1e-9)).astype(np.float32)
