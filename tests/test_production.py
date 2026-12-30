@@ -177,6 +177,66 @@ class Tools(unittest.TestCase):
         self.assertAlmostEqual(share(2)[70], .45, places=2)  # half way in the joint itself
         self.assertAlmostEqual(share(3)[34], .9, places=4)
 
+    def test_dense_toe_does_not_turn_the_foot(self):
+        from hy3dgen.rigging.motions import _leg_fit
+        names, parents = ['L_UpperLeg', 'R_UpperLeg', 'L_LowerLeg', 'L_Foot'], [-1, -1, 0, 2]
+        pos = np.array([[.13, .95, 0], [-.13, .95, 0], [.16, .5, 0], [.2, .08, 0]])
+        rng = np.random.default_rng(1)
+        foot = np.c_[rng.uniform(-.06, .06, 500) + .2, rng.uniform(0, .05, 500), rng.uniform(-.05, .2, 500)]
+        toe = np.c_[rng.uniform(.0, .02, 700) + .2, rng.uniform(0, .02, 700), rng.uniform(.2, .21, 700)]
+        for V in (foot, np.r_[foot, toe + [.03, 0, 0]], np.r_[foot, toe - [.06, 0, 0]]):
+            fit = _leg_fit(V, np.full((len(V), 1), 3), np.ones((len(V), 1)), names, parents, pos, 'L')
+            self.assertLess(abs(np.degrees(fit[2])), 4)
+
+    def test_loose_front_locks_get_their_own_chains(self):
+        from hy3dgen.rigging.hair import LOCK_SWING, build, clearance, simulate
+        names = ['Hips', 'Spine', 'Chest', 'Neck', 'Head', 'Head_end', 'L_UpperLeg', 'R_UpperLeg']
+        pos = np.array([[0, 1, 0], [0, 1.1, 0], [0, 1.25, 0], [0, 1.45, 0], [0, 1.55, 0], [0, 1.8, 0], [.1, .9, 0],
+                        [-.1, .9, 0]], float)
+        parents = [-1, 0, 1, 2, 3, 4, 0, 0]
+        body = trimesh.creation.box((.3, 1.8, .2)).subdivide_to_size(.03)
+        body.apply_translation((0, .9, 0))
+        sheet = trimesh.creation.box((.4, .6, .03)).subdivide().subdivide().subdivide().subdivide()
+        sheet.apply_translation((0, 1.4, -.2))
+        parts = [body, sheet]
+        for x in (.11, -.11):
+            lock = trimesh.creation.box((.03, .4, .03)).subdivide().subdivide().subdivide().subdivide()
+            lock.apply_translation((x, 1.4, .125))
+            parts.append(lock)
+        m = trimesh.util.concatenate(parts)
+        part = np.repeat(np.arange(4), [len(q.vertices) for q in parts])
+        idx = np.argmin(np.linalg.norm(m.vertices[:, None] - pos[None], axis=2), 1)
+        idx[part > 0] = 4
+        rig = build(m.vertices, m.faces, idx[:, None], np.ones((len(idx), 1)), names, parents, pos, part > 0)
+        first = {rig['names'][c[0]] for c in rig['chains']}
+        self.assertTrue({'Hair_FrontLLock_1', 'Hair_FrontRLock_1'} <= first)
+        np.testing.assert_allclose(rig['joint_weights'].sum(1), 1, atol=1e-6)
+        for k, label in ((2, 'FrontLLock'), (3, 'FrontRLock')):  # nothing else moves a lock, and it moves nothing else
+            mine = np.array([n == 'Head' or label in n for n in rig['names']])
+            own = np.array([label in n for n in rig['names']])
+            on = part == k
+            self.assertTrue(((rig['joint_weights'] < 1e-6) | mine[rig['joint_indices']])[on].all())
+            self.assertFalse(((rig['joint_weights'] > 1e-6) & own[rig['joint_indices']])[~on].any())
+            tip = on & (m.vertices[:, 1] < 1.22)
+            self.assertGreater((rig['joint_weights'] * own[rig['joint_indices']]).sum(1)[tip].min(), .99)
+        # shaken hard, a lock stays near its shape and out of the chest
+        rig['clearance'] = clearance(rig, m.vertices)
+        frames, J = 30, len(names)
+        T = np.tile(np.asarray(pos)[None], (frames, 1, 1))
+        T += (.1 * np.sin(np.linspace(0, 6 * np.pi, frames)))[:, None, None] * np.array([1, 1, 1.])
+        R = simulate(rig, np.tile(np.eye(3), (frames, J, 1, 1)), T, 1.8, -1.0)
+        for c, ids in enumerate(rig['chains']):
+            if 'Lock' in rig['names'][ids[0]]:
+                G, x = np.tile(np.eye(3), (frames, 1, 1)), np.zeros((frames, 3))
+                for j in range(len(ids) - 1):
+                    G = G @ R[:, c, j]
+                    angle = np.degrees(np.arccos(np.clip((np.trace(G, axis1=1, axis2=2) - 1) / 2, -1, 1)))
+                    self.assertLess(angle.max(), LOCK_SWING[j] + 1)
+                    x += G @ (rig['positions'][ids[j + 1]] - rig['positions'][ids[j]])
+                rest = rig['positions'][ids[-1]] - rig['positions'][ids[0]]
+                self.assertGreater((x[:, 2] - rest[2]).min(), -.012)
+                self.assertGreater(np.linalg.norm(x - rest, axis=1).max(), .005)
+
     def test_running_feet_point_ahead_and_fists_close(self):
         from hy3dgen.rigging.motions import _close_hand, _leg_fit, _straight_leg, run_pose, world_transforms
         names, parents, pos = ['Hips'], [-1], [[0, 1, 0]]

@@ -83,6 +83,34 @@ def _move_as_one(p, W, H, rounds=3):
     return W
 
 
+def loose_locks(v, E, hair, head, root_y, H, forward=1.0):
+    """Locks modelled as pieces of their own that hang from the head in front: [(vertex ids, distance from top)]."""
+    n = len(v)
+    _, piece = connected_components(coo_matrix((np.ones(len(E)), (E[:, 0], E[:, 1])), shape=(n, n)), directed=False)
+    main = np.bincount(piece).argmax()
+    rest = cKDTree(v[piece == main])
+    out = []
+    for k in np.unique(piece[hair]):
+        ids = np.nonzero(piece == k)[0]
+        if k == main or len(ids) < 30:
+            continue
+        p = v[ids]
+        top, size = p[:, 1].max(), np.ptp(p, axis=0)
+        end = p[p[:, 1] > top - 0.03 * H]
+        width = np.median([np.ptp(p[b][:, [0, 2]], axis=0).max() for y in np.linspace(p[:, 1].min(), top, 12)[2:-2]
+                           if (b := np.abs(p[:, 1] - y) < 0.01 * H).sum() > 3] or [np.inf])
+        if (size[1] < 0.07 * H or width > 0.35 * size[1] or top < root_y - 0.08 * H
+                or p[:, 1].min() > root_y - 0.05 * H or forward * (p[:, 2].mean() - head[2]) < 0
+                or rest.query(end)[0].min() > 0.02 * H):
+            continue
+        # walk down the middle of the lock
+        ys = np.linspace(top, p[:, 1].min(), 24)
+        mid = np.array([np.average(p, axis=0, weights=np.exp(-((p[:, 1] - y) / (0.01 * H)) ** 2) + 1e-12) for y in ys])
+        run = np.r_[0, np.cumsum(np.linalg.norm(np.diff(mid, axis=0), axis=1))]
+        out.append((ids, np.interp(-p[:, 1], -ys, run), mid, run))
+    return out
+
+
 def build(V, F, idx, w, names, parents, positions, hair, forward=1.0):
     """Add hair chains to a rig. Returns None for short hair, else a dict with the extended rig and chain ids."""
     V, F = np.asarray(V, float), np.asarray(F)
@@ -96,13 +124,20 @@ def build(V, F, idx, w, names, parents, positions, hair, forward=1.0):
     head, neck = names.index('Head'), names.index('Neck')
     root_y, axis_x = positions[head, 1] + 0.02 * H, positions[head, 0]
 
+    # locks that are pieces of their own keep out of everything below and get their own chains at the end
+    locks = loose_locks(v, E, h, positions[head], root_y, H, forward)
+    lock = np.zeros(n, bool)
+    for ids, *_ in locks:
+        lock[ids] = True
+    h = h & ~lock
+
     # Where the sheet is thick the mask misses it. Such patches only touch hair, never the body: take them back.
     # Same for patches that hang on to the back by a few faces but stand well clear of it.
     bone_d = np.min([_to_segment(v, positions[p], positions[j])[0] for j, p in enumerate(parents) if p >= 0], 0)
     spine_z = np.interp(v[:, 1], *np.array([(positions[names.index(k), 1], positions[names.index(k), 2])
                                             for k in ('Hips', 'Spine', 'Chest', 'Neck')]).T)
     h = h | ((bone_d > 0.072 * H) & (forward * (v[:, 2] - spine_z) < -0.05 * H) & (v[:, 1] < root_y)
-             & (v[:, 1] > positions[names.index('Spine'), 1]))
+             & (v[:, 1] > positions[names.index('Spine'), 1]) & ~lock)
     be = E[~h[E[:, 0]] & ~h[E[:, 1]]]
     _, piece = connected_components(coo_matrix((np.ones(len(be)), (be[:, 0], be[:, 1])), shape=(n, n)), directed=False)
     size = np.bincount(piece[~h], minlength=piece.max() + 1)
@@ -112,6 +147,7 @@ def build(V, F, idx, w, names, parents, positions, hair, forward=1.0):
     near_hair[piece[np.where(h[border[:, 0]], border[:, 1], border[:, 0])]] = True
     lost = near_hair & (size < 0.05 * n) & (height < root_y) & (height > positions[names.index('Hips'), 1])
     lost[size.argmax()] = False
+    lost[np.unique(piece[lock])] = False
     h = h | (lost[piece] & ~h)
 
     # The lower face is thin enough to look like hair. It belongs to the head, and so do the locks resting on it:
@@ -189,6 +225,27 @@ def build(V, F, idx, w, names, parents, positions, hair, forward=1.0):
             W[np.arange(n), j] += cw * part
     if not chains:
         return None
+    for ids, along, mid, run in locks:
+        x0 = forward * (mid[-1, 0] - axis_x)
+        label = f"Front{'L' if x0 > 0 else 'R'}Lock"
+        if any(q.startswith(f'Hair_{label}_') for q in names):
+            label += str(len(names))
+        # above the chin the lock is held by the head
+        start = min(np.interp(-(min(chin, root_y) + 0.01 * H), -mid[:, 1], run), 0.5 * run[-1])
+        L = (run[-1] - start) / BONES
+        own = []
+        for j in range(BONES + 1):
+            names.append(f'Hair_{label}_{j + 1}' if j < BONES else f'Hair_{label}_end')
+            parents.append(head if j == 0 else own[-1])
+            pos.append(np.array([np.interp(start + j * L, run, mid[:, a]) for a in range(3)]))
+            own.append(len(names) - 1)
+        chains.append(own)
+        W = np.pad(W, ((0, 0), (0, max(0, len(names) - W.shape[1]))))
+        c = np.clip((along - start) / L - 0.5, -1, BONES - 1)
+        lo = np.floor(c).astype(int)
+        W[ids] = 0
+        for lev, part in ((lo, 1 - (c - lo)), (np.minimum(lo + 1, BONES - 1), c - lo)):
+            W[ids, np.where(lev < 0, head, np.array(own)[np.maximum(lev, 0)])] += part
     W = W[:, :len(names)]
     if chin < root_y:  # hold the jaw to the head, fading out towards the neck
         rigid = (_smoothstep((z - 0.02 * H) / (0.03 * H)) * _smoothstep((v[:, 1] - chin) / (0.01 * H) + 1)
@@ -197,7 +254,7 @@ def build(V, F, idx, w, names, parents, positions, hair, forward=1.0):
         base[:, head] += rigid[:, 0]
 
     # A lock that ends on the shoulder can go from head to shoulder within one long edge: ease that over a few.
-    free = ~hang & ((v[:, 1] < chin) | (np.abs(v[:, 0] - axis_x) > 0.05 * H)) & (v[:, 1] < root_y)
+    free = ~hang & ~lock & ((v[:, 1] < chin) | (np.abs(v[:, 0] - axis_x) > 0.05 * H)) & (v[:, 1] < root_y)
     be = E[~hang[E[:, 0]] & ~hang[E[:, 1]]]
     near = coo_matrix((np.ones(2 * len(be)), (np.r_[be[:, 0], be[:, 1]], np.r_[be[:, 1], be[:, 0]])), shape=(n, n)).tocsr()
     count = np.maximum(np.asarray(near.sum(1)), 1)
@@ -224,6 +281,8 @@ def build(V, F, idx, w, names, parents, positions, hair, forward=1.0):
     rounds = int(np.clip((0.012 * H / np.median(length)) ** 2 * 4, 3, 40))
     for _ in range(rounds):
         full = np.where(hang[:, None], 0.5 * full + 0.5 * (A @ full) / deg, full)
+    full[lock] = W[lock]
+    hang = hang | lock
     order = np.argsort(-full, 1)[:, :5]
     top = np.take_along_axis(full, order, 1)
     soft = np.clip(top[:, :4] - top[:, 4:], 0, None)
@@ -251,6 +310,7 @@ def _unit(x):
     return x / np.maximum(np.linalg.norm(x, axis=-1, keepdims=True), 1e-9)
 
 
+LOCK_SWING = (6, 11, 16, 20)  # degrees
 CAPSULES = (('Hips', 'Spine', .075), ('Spine', 'Chest', .075), ('Chest', 'Neck', .07), ('Head', 'Head_end', .075))
 # Pushed radially, a fast arm hooks the hair and drags it to the wrong side of the body: arms only push it backwards.
 ARMS = (('L_UpperArm', 'L_LowerArm'), ('L_LowerArm', 'L_Hand'), ('R_UpperArm', 'R_LowerArm'), ('R_LowerArm', 'R_Hand'))
@@ -279,7 +339,11 @@ def simulate(rig, G, T, H, ground, fps=30, loop=False, substeps=4, stiffness=55.
     seg = np.linalg.norm(np.diff(rest, axis=1), axis=2)
     C, N = rest.shape[:2]
     soft = stiffness * np.linspace(1.6, 0.35, N - 1)[None, :, None]
-    cos_max, sin_max = np.cos(np.radians(max_swing)), np.sin(np.radians(max_swing))
+    # short locks in front of the shoulders sway a little and slide over the chest, never into it
+    short = np.array([names[c[0]].split('_')[1].startswith('Front') and 'Lock' in names[c[0]] for c in chains])
+    swing = np.radians(np.where(short[:, None], LOCK_SWING, max_swing))
+    cos_max, sin_max = np.cos(swing), np.sin(swing)
+    soft = soft * np.where(short, 2.0, 1.0)[:, None, None]
     # neighbouring back chains carry one fused sheet: keep them about as far apart as they were modelled
     links = [(a, a + 1) for a in range(C - 1) if names[chains[a, 0]].startswith('Hair_Back')
              and names[chains[a + 1, 0]].startswith('Hair_Back')]
@@ -323,7 +387,9 @@ def simulate(rig, G, T, H, ground, fps=30, loop=False, substeps=4, stiffness=55.
             vel[:, 1:] = (vel[:, 1:] + dt * force) * np.exp(-damping * dt)
             x[:, 1:] += dt * vel[:, 1:]
             x[:, 0] = target[:, 0]
-            back = _unit((G[p, chest] * (1 - t) + G[f, chest] * t) @ back0)
+            Rc = G[p, chest] * (1 - t) + G[f, chest] * t
+            back = _unit(Rc @ back0)
+            lying = np.einsum('ab,cjb->cja', Rc, pos[chains[short]] - pos[chest]) + Th[chest]
             for _ in range(3):
                 if len(la):
                     e = x[lb, 1:] - x[la, 1:]
@@ -335,6 +401,9 @@ def simulate(rig, G, T, H, ground, fps=30, loop=False, substeps=4, stiffness=55.
                     d, c = _to_segment(x[:, 1:], Th[ia], Th[ib])
                     push = np.clip(r - d, 0, None)[..., None]
                     x[:, 1:] += push * (x[:, 1:] - c) / np.maximum(d, 1e-6)[..., None]
+                if short.any():
+                    sunk = np.clip((x[short][:, 1:] - lying[:, 1:]) @ back, 0, None)
+                    x[short, 1:] -= sunk[..., None] * back
                 if arms:
                     for ia, ib, already, free in arms:
                         need = np.clip(_behind(x[:, 1:], Th[ia], Th[ib], back, 0.05 * H) - already, 0, 0.12 * H) * free
@@ -346,7 +415,8 @@ def simulate(rig, G, T, H, ground, fps=30, loop=False, substeps=4, stiffness=55.
                     dr = _unit(x[:, j] - x[:, j - 1])
                     cos = np.einsum('ij,ij->i', dr, t)[:, None]
                     side = _unit(dr - cos * t)          # stay inside a cone around the modelled direction
-                    dr = np.where(cos < cos_max[j - 1], cos_max[j - 1] * t + sin_max[j - 1] * side, dr)
+                    cm, sm = cos_max[:, j - 1, None], sin_max[:, j - 1, None]
+                    dr = np.where(cos < cm, cm * t + sm * side, dr)
                     # hair lying on the floor bends more than hair in the air: raise the direction, keep the length
                     lift = np.clip((ground + low[:, j - 1] - x[:, j - 1, 1]) / seg[:, j - 1], -1, 1)
                     flat = dr[:, 1] < lift

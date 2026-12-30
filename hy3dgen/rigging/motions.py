@@ -142,11 +142,17 @@ def _leg_fit(V, idx, w, names, parents, positions, side):
     yaw = 0.0
     if on.sum() > 20:
         P = V[on][:, [0, 2]]
-        lo, hi = np.percentile(P[:, 1], [20, 80])  # from heel to toes; spread toes would fool a main axis
-        middle = lambda q: 0.5 * (q[:, 0].min() + q[:, 0].max())
-        ends = [P[P[:, 1] <= lo], P[P[:, 1] >= hi]]
-        yaw = np.clip(np.arctan((middle(ends[1]) - middle(ends[0]))
-                                / max(ends[1][:, 1].mean() - ends[0][:, 1].mean(), 1e-6)), -0.5, 0.5)
+        # Middle of the foot in slices of equal length from heel to toes, then the median slope between them.
+        # Spread toes would fool a main axis, and a dense patch of vertices on one toe any share of the vertices.
+        lo, hi = np.percentile(P[:, 1], [1, 99])
+        cell = np.clip((P[:, 1] - lo) / max(hi - lo, 1e-9) * 10, 0, 9).astype(int)
+        mids = np.array([[0.5 * (q[:, 0].min() + q[:, 0].max()), 0.5 * (q[:, 1].min() + q[:, 1].max())]
+                         for c in range(10) if len(q := P[cell == c]) >= 4]).reshape(-1, 2)
+        i, j = np.triu_indices(len(mids), 1)
+        far = mids[j, 1] - mids[i, 1] > 0.3 * (hi - lo)
+        if far.any():
+            slope = (mids[j, 0] - mids[i, 0])[far] / (mids[j, 1] - mids[i, 1])[far]
+            yaw = np.clip(np.arctan(np.median(slope)), -0.5, 0.5)
     return thigh - lean(hip, knee), shin - lean(knee, foot), -yaw
 
 
