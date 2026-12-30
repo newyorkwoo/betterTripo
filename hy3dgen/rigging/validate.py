@@ -17,6 +17,42 @@ from .skeleton import Skeleton, MIRROR_PAIRS, UP
 from .skinning import winding_number, forward_kinematics, linear_blend_skinning, axis_angle_to_matrix, unique_edges
 
 
+CENTRAL_JOINTS = ('Hips', 'Spine', 'Chest', 'Neck', 'Head')
+
+
+@torch.no_grad()
+def _fix_central_joint(p, verts, faces, lat, height, reach=0.12, clearance=0.006):
+    """Nearest solid spot for a joint of the body's centre line, searched inside the middle plane only.
+
+    The hips of a character whose thighs (or thigh armour) do not touch can land in the gap between the legs.
+    The nearest surface is then a thigh, but a pelvis moved into one thigh is never right. Every height within
+    ``reach`` is scanned front to back; the joint goes to the middle of the solid span that needs the least move
+    (going down counts double, a pelvis does not belong lower between the legs).
+    """
+    dep = 2 if lat == 0 else 0
+    lo, hi = float(verts[:, dep].min()), float(verts[:, dep].max())
+    dys = torch.linspace(-reach, reach, 33, device=verts.device) * height
+    deps = torch.linspace(lo, hi, 64, device=verts.device)
+    grid = p[None, None].repeat(len(dys), len(deps), 1)
+    grid[..., UP] += dys[:, None]
+    grid[..., dep] = deps[None]
+    solid = (winding_number(grid.reshape(-1, 3), verts, faces).abs() > 0.5).reshape(len(dys), len(deps)).cpu().numpy()
+    step = (hi - lo) / 63
+    best, best_cost = None, float('inf')
+    for r in range(len(dys)):
+        row = np.concatenate([[False], solid[r], [False]]).astype(np.int8)
+        starts, ends = np.nonzero(np.diff(row) == 1)[0], np.nonzero(np.diff(row) == -1)[0]
+        for a, b in zip(starts, ends):
+            if (b - a) * step < 2 * clearance * height:  # a sliver (a belt plate, a strand of hair)
+                continue
+            mid = grid[r, (a + b - 1) // 2]
+            dy = float(dys[r])
+            cost = abs(dy) * (2.0 if dy < 0 else 1.0) + 0.5 * abs(float(mid[dep] - p[dep]))
+            if cost < best_cost:
+                best, best_cost = mid.clone(), cost
+    return best
+
+
 @torch.no_grad()
 def fix_joints_inside(skeleton: Skeleton, verts: torch.Tensor, faces: torch.Tensor,
                       knn: int = 32, samples: int = 48, max_depth_rel: float = 0.2, max_move_rel: float = 0.06):
@@ -24,7 +60,8 @@ def fix_joints_inside(skeleton: Skeleton, verts: torch.Tensor, faces: torch.Tens
 
     For each outside joint: take its nearest surface points, march inwards along their averaged
     inverted normal, and place the joint in the middle of the first inside span (the local medial
-    point of that limb). All winding-number tests run batched on the GPU.
+    point of that limb). Joints of the centre line only move within the middle plane.
+    All winding-number tests run batched on the GPU.
     """
     from .skinning import vertex_normals, signed_volume
     device = verts.device
@@ -38,6 +75,13 @@ def fix_joints_inside(skeleton: Skeleton, verts: torch.Tensor, faces: torch.Tens
     moved = []
     for j in range(skeleton.num_joints):
         if skeleton.is_end[j] or gwn[j] > 0.5:
+            continue
+        if skeleton.rig_type == 'humanoid' and skeleton.names[j] in CENTRAL_JOINTS:
+            spot = _fix_central_joint(P[j], verts, faces, int(skeleton.meta.get('lateral_axis', 0)),
+                                      float(verts[:, UP].max() - verts[:, UP].min()))
+            if spot is not None:
+                P[j] = spot
+                moved.append(skeleton.names[j])
             continue
         # nearest surface patch: the closest vertex and its neighbours on the same side
         # (averaging over e.g. both legs would cancel the normals out)

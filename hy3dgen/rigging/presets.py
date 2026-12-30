@@ -104,7 +104,10 @@ def symmetrize_skeleton(skeleton):
     name_to_idx = {n: i for i, n in enumerate(skeleton.names)}
     if 'Hips' not in name_to_idx:
         return skeleton
-    c_lat = float(skeleton.positions[name_to_idx['Hips'], lat])
+    # the centre line comes from all limb pairs: a single displaced joint must not shift the whole body
+    mids = [0.5 * (skeleton.positions[i, lat] + skeleton.positions[name_to_idx['R_' + n[2:]], lat])
+            for n, i in name_to_idx.items() if n.startswith('L_') and 'R_' + n[2:] in name_to_idx]
+    c_lat = float(np.median(mids)) if mids else float(skeleton.positions[name_to_idx['Hips'], lat])
     for name in skeleton.names:
         if not name.startswith('L_'):
             continue

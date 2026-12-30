@@ -12,6 +12,7 @@
 # fine-tuning enabling code and other elements of the foregoing made publicly available
 # by Tencent in accordance with TENCENT HUNYUAN COMMUNITY LICENSE AGREEMENT.
 
+import gc
 import json
 import os
 import random
@@ -21,6 +22,7 @@ from glob import glob
 from pathlib import Path
 
 import gradio as gr
+import numpy as np
 import torch
 import trimesh
 import uvicorn
@@ -131,6 +133,68 @@ _LAST_SESSION_CACHE = {
 def _empty_cache():
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+    elif torch.backends.mps.is_available():
+        torch.mps.empty_cache()
+
+
+class _OnDemand:
+    """A model that is loaded at its first use and can be let go while another one needs the memory."""
+
+    def __init__(self, load):
+        self._load, self._model = load, None
+
+    def load(self):
+        if self._model is None:
+            self._model = self._load()
+        return self._model
+
+    def release(self):
+        self._model = None
+        gc.collect()
+        _empty_cache()
+
+    def __getattr__(self, name):
+        return getattr(self.load(), name)
+
+    def __call__(self, *a, **k):
+        return self.load()(*a, **k)
+
+
+ENGINE_CHOICES = [('TRELLIS.2（細節較好，約 5–8 分鐘）', 'trellis2'), ('Hunyuan3D（原本的模型）', 'hunyuan')]
+
+
+def _make_room():
+    """Unload the app's own models before another program needs the memory; they come back at their next use."""
+    i23d_worker.release()
+    if HAS_TEXTUREGEN:
+        texgen_worker.release()
+
+
+def _only(worker):
+    """Where graphics and system memory are one (Mac), keep a single big model loaded; reloading takes seconds."""
+    if torch.backends.mps.is_available():
+        for other in [i23d_worker] + ([texgen_worker] if HAS_TEXTUREGEN else []):
+            if other is not worker:
+                other.release()
+
+
+def _shape_with_trellis2(images, seed, target_faces, time_meta, stats, progress=None):
+    """Closed mesh from the TRELLIS.2 engine; the project's own models make room for it."""
+    images = {k: v if v.mode == 'RGBA' and v.getchannel('A').getextrema()[0] <= 250 else rmbg_worker(v.convert('RGB'))
+              for k, v in images.items()}
+    _make_room()
+    start = time.time()
+    faces = int(np.clip(int(target_faces or 0) or 100000, 5000, 100000))
+    try:
+        mesh, info = trellis2.generate(images, seed=seed, faces=faces,
+                                       progress=(lambda f, m: progress(f, desc=m)) if progress else None)
+    except (RuntimeError, ValueError) as e:
+        logger.error(e)
+        raise gr.Error(str(e)[:400])
+    time_meta['shape generation'] = time.time() - start
+    stats['model']['shapegen'] = 'microsoft/TRELLIS.2-4B'
+    stats['trellis2'] = info
+    return mesh, images
 
 
 def _parse_bake_render_size(value):
@@ -216,6 +280,7 @@ def _texture_and_finish(
 
     tmp_time = time.time()
     parsed_bake = _parse_bake_render_size(bake_render_size)
+    _only(texgen_worker)
     texgen_worker.set_texture_options(
         texture_size=int(texture_size),
         bake_render_size=parsed_bake,
@@ -240,6 +305,7 @@ def _texture_and_finish(
     views = _LAST_SESSION_CACHE.get('views') or {}
     stats['params']['projected_views'] = ['front', *views] if exact_front_projection else []
     textured_mesh = texgen_worker(mesh, image, views=views)
+    _empty_cache()
     logger.info("---Texture Generation takes %.2f seconds ---" % (time.time() - tmp_time))
     stats['time']['texture generation'] = time.time() - tmp_time
 
@@ -521,6 +587,7 @@ def studio_production(upload_path=None, target_quads=10000, texture_size=2048, r
     """Quads, baked PBR, LODs, parts, rig with clips and engine/print formats in one pack."""
     source = upload_path or _LAST_SESSION_CACHE['asset_path'] or _resolve_studio_mesh(None)
     save_folder = gen_save_folder()
+    _make_room()  # baking takes several gigabytes in Blender
     try:
         report = build_production_asset(
             source, save_folder, target_quads=int(target_quads), texture_size=int(texture_size), rig_type=rig_type,
@@ -554,7 +621,10 @@ def _gen_shape(
     face_mode='native',
     remove_floaters=False,
     remove_degenerate=False,
+    engine=None,
+    progress=None,
 ):
+    engine = engine or DEFAULT_ENGINE
     if not MV_MODE and image is None and caption is None:
         raise gr.Error("Please provide either a caption or an image.")
     if MV_MODE:
@@ -620,6 +690,13 @@ def _gen_shape(
             image = rmbg_worker(image.convert('RGB'))
             time_meta['remove background'] = time.time() - start_time
 
+    if engine == 'trellis2':
+        mesh, views = _shape_with_trellis2(image if MV_MODE else {'front': image}, seed, target_faces, time_meta, stats,
+                                           progress)
+        image, latents = views if MV_MODE else views['front'], None
+        return _remember_shape(mesh, image, latents, save_folder, stats, time_meta, seed)
+
+    _only(i23d_worker)
     # Always sample latents so we can cache them for instant face-count re-decoding
     start_time = time.time()
     generator = torch.Generator()
@@ -651,7 +728,10 @@ def _gen_shape(
         time_meta=time_meta,
     )
     logger.info("---Shape generation takes %.2f seconds ---" % (time.time() - start_time))
+    return _remember_shape(mesh, image, latents, save_folder, stats, time_meta, seed)
 
+
+def _remember_shape(mesh, image, latents, save_folder, stats, time_meta, seed):
     stats['number_of_faces'] = mesh.faces.shape[0]
     stats['number_of_vertices'] = mesh.vertices.shape[0]
     stats['time'] = time_meta
@@ -700,6 +780,8 @@ def generation_all(
     remove_degenerate=False,
     exact_front_projection=True,
     front_projection_strength=1.0,
+    engine=None,
+    progress=gr.Progress(),
 ):
     start_time_0 = time.time()
     mesh, image, save_folder, stats, seed = _gen_shape(
@@ -720,6 +802,8 @@ def generation_all(
         face_mode=face_mode,
         remove_floaters=remove_floaters,
         remove_degenerate=remove_degenerate,
+        engine=engine,
+        progress=progress,
     )
     path = export_mesh(mesh, save_folder, textured=False)
 
@@ -775,6 +859,8 @@ def shape_generation(
     rig_type='none',
     remove_floaters=False,
     remove_degenerate=False,
+    engine=None,
+    progress=gr.Progress(),
 ):
     start_time_0 = time.time()
     mesh, image, save_folder, stats, seed = _gen_shape(
@@ -795,6 +881,8 @@ def shape_generation(
         face_mode=face_mode,
         remove_floaters=remove_floaters,
         remove_degenerate=remove_degenerate,
+        engine=engine,
+        progress=progress,
     )
     rig_path = rig_mesh(mesh, rig_type, save_folder, stats)
     stats['time']['total'] = time.time() - start_time_0
@@ -827,6 +915,8 @@ def redecode_last_shape(
     rig_type='none',
 ):
     """Re-decode cached latents at a new face count / octree resolution (skips slow DiT diffusion)."""
+    if _LAST_SESSION_CACHE['latents'] is None and _LAST_SESSION_CACHE['mesh'] is not None:
+        raise gr.Error('TRELLIS.2 的模型不能重新解碼面數，請改用「重新拓撲」工具調整面數。')
     if _LAST_SESSION_CACHE['latents'] is None:
         raise gr.Error("No cached shape yet. Click 'Gen Shape' or 'Gen Textured Shape' first.")
     start_time_0 = time.time()
@@ -1023,6 +1113,13 @@ def build_app():
                                                       sources=['upload', 'clipboard'], height=140,
                                                       min_width=100, elem_classes='mv-image')
 
+                engine = gr.Radio(
+                    label='形狀模型',
+                    choices=ENGINE_CHOICES if HAS_TRELLIS2 else ENGINE_CHOICES[1:],
+                    value=DEFAULT_ENGINE,
+                    info='TRELLIS.2 固定輸出最多 10 萬面的封閉模型；推論步數、八叉樹等設定只影響 Hunyuan3D'
+                    if HAS_TRELLIS2 else '想用細節更好的 TRELLIS.2：執行 bash hy3dgen/trellis2/setup.sh 後重新啟動',
+                )
                 with gr.Row():
                     btn = gr.Button(value='生成白模', variant='primary', min_width=100)
                     btn_all = gr.Button(value='生成上色 3D 模型',
@@ -1320,6 +1417,7 @@ def build_app():
                 rig_type,
                 remove_floaters,
                 remove_degenerate,
+                engine,
             ],
             outputs=[file_out, html_gen_mesh, stats, seed, file_rig]
         ).then(
@@ -1363,6 +1461,7 @@ def build_app():
                 remove_degenerate,
                 exact_front_projection,
                 front_projection_strength,
+                engine,
             ],
             outputs=[file_out, file_out2, html_gen_mesh, stats, seed, file_rig]
         ).then(
@@ -1606,6 +1705,8 @@ if __name__ == '__main__':
     parser.add_argument('--detail', choices=['normal', 'high'], default='normal',
                         help='high: finer shape (octree 512), more triangles and texture, e.g. for characters with '
                              'faces. Several minutes slower')
+    parser.add_argument('--shape_engine', choices=['auto', 'trellis2', 'hunyuan'], default='auto',
+                        help='which shape model is selected at the start; auto: TRELLIS.2 if it is installed')
     args = parser.parse_args()
     if args.detail == 'high':
         args.target_faces = max(args.target_faces, 600_000)
@@ -1647,10 +1748,15 @@ if __name__ == '__main__':
         try:
             from hy3dgen.texgen import Hunyuan3DPaintPipeline
 
-            texgen_worker = Hunyuan3DPaintPipeline.from_pretrained(args.texgen_model_path)
-            texgen_worker.set_texture_resolution(args.texture_size)
-            if args.low_vram_mode:
-                texgen_worker.enable_model_cpu_offload()
+            def load_texture_model():
+                worker = Hunyuan3DPaintPipeline.from_pretrained(args.texgen_model_path)
+                worker.set_texture_resolution(args.texture_size)
+                if args.low_vram_mode:
+                    worker.enable_model_cpu_offload()
+                return worker
+
+            texgen_worker = _OnDemand(load_texture_model)
+            texgen_worker.load()
             # Not help much, ignore for now.
             # if args.compile:
             #     texgen_worker.models['delight_model'].pipeline.unet.compile()
@@ -1685,17 +1791,30 @@ if __name__ == '__main__':
     from hy3dgen.rembg import BackgroundRemover
 
     rmbg_worker = BackgroundRemover()
-    i23d_worker = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
-        args.model_path,
-        subfolder=args.subfolder,
-        use_safetensors=True,
-        device=args.device,
-    )
-    if args.enable_flashvdm:
-        mc_algo = 'mc' if args.device in ['cpu', 'mps'] else args.mc_algo
-        i23d_worker.enable_flashvdm(mc_algo=mc_algo)
-    if args.compile:
-        i23d_worker.compile()
+
+    def load_shape_model():
+        worker = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
+            args.model_path,
+            subfolder=args.subfolder,
+            use_safetensors=True,
+            device=args.device,
+        )
+        if args.enable_flashvdm:
+            mc_algo = 'mc' if args.device in ['cpu', 'mps'] else args.mc_algo
+            worker.enable_flashvdm(mc_algo=mc_algo)
+        if args.compile:
+            worker.compile()
+        return worker
+
+    from hy3dgen import trellis2
+
+    HAS_TRELLIS2 = trellis2.available()
+    if args.shape_engine == 'trellis2' and not HAS_TRELLIS2:
+        parser.error('TRELLIS.2 is not installed. ' + trellis2.HINT)
+    DEFAULT_ENGINE = 'trellis2' if HAS_TRELLIS2 and args.shape_engine != 'hunyuan' else 'hunyuan'
+    i23d_worker = _OnDemand(load_shape_model)
+    if DEFAULT_ENGINE == 'hunyuan':
+        i23d_worker.load()
 
     floater_remove_worker = FloaterRemover()
     degenerate_face_remove_worker = DegenerateFaceRemover()

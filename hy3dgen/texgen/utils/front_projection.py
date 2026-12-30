@@ -213,6 +213,19 @@ def _vertex_weights(verts, faces, nz, vis, normal_min, normal_full, close_rings=
     return np.where(turned, 0.0, np.where(near, w, 0.0)[inv])
 
 
+def _behind_edge(depth, solid, height_px, margin, gap):
+    """Pixels that lie just behind the edge of something nearer (the thigh around a hanging hand).
+
+    The drawing and the model never agree to the pixel: next to such an edge the picture may already show the
+    nearer piece, and its colours would be printed on the surface behind. ``depth`` grows towards the viewer.
+    """
+    import cv2
+    r = max(1, int(round(margin * height_px)))
+    near = np.where(solid, depth, np.float32(-1e9)).astype(np.float32)
+    near = cv2.dilate(near, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1)))
+    return solid & (near - depth > gap)
+
+
 def project_front_image_onto_mesh(
     mesh,
     image,
@@ -260,6 +273,7 @@ def project_front_image_onto_mesh(
         orig_rgba = _crop_to_alpha(image)
         if orig_rgba.shape[1] < 4 or orig_rgba.shape[0] < 4:
             return mesh
+        region = None
         orig_rgba = _upscale_and_sharpen_rgba(orig_rgba, max_dim=2048, sharpen_amount=sharpen)
         oh, ow = orig_rgba.shape[:2]
 
@@ -324,6 +338,25 @@ def project_front_image_onto_mesh(
                 ahead = np.maximum(np.clip((own[:, 2] - c[2] + 0.75 * rad) / (0.15 * rad), 0, 1),
                                    np.clip((np.asarray(mesh.vertex_normals)[:, 2] - 0.15) / 0.2, 0, 1))
                 w_v = w_v * (1 - head * ahead * (1 - _beside_head(own, c, rad)))
+        height = max(ymax - ymin, 1e-6)
+        # side pictures are fitted loosely (an arm can hang a few percent off), front and back lie much closer
+        shadow = _behind_edge(z_front.astype(np.float32), f_front > 0, z_res,
+                              0.03 if view in ('left', 'right') else 0.007, 0.02 * height)
+        hidden = shadow[zy_v, zx_v]
+        if view in ('front', 'back'):
+            # These two line up well. Only the temples need it, where headphones stand off the hair;
+            # the middle of the face (chin over neck, fringe over eyes) needs every texel.
+            hidden = hidden & (region is not None and view == 'front')
+            if region is not None:
+                off = np.abs(verts - region[0]) / region[1]
+                hidden = hidden & (off[:, 0] > 0.55) & (off[:, 1] < 1.2)
+        w_v = np.where(hidden, 0.0, w_v)
+        # The ink around the figure belongs to its outline, not to the surface turning away there.
+        depth_in = cv2.distanceTransform(np.pad((orig_rgba[:, :, 3] > 128).astype(np.uint8), 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
+        k = 2 * int(0.012 * oh) + 1  # a thin strand is all rim: there the picture is all there is
+        ink = ((depth_in < 0.006 * oh) & (cv2.dilate(depth_in, np.ones((k, k), np.uint8)) > 0.011 * oh)).astype(np.float32)
+        rim = _bilinear_sample(ink, u_img_v * (ow - 1), v_img_v * (oh - 1)) > 0.5
+        w_v = np.where(rim & (vnorms[:, 2] < 0.6), 0.0, w_v)
         # Hairline gaps in the picture (the fold behind the fringe, across an eye) show the old texture as
         # dark scratches. Whatever surface is visible there takes the artwork, however steep it is.
         g_res = max(z_res, 3072)
@@ -333,6 +366,7 @@ def project_front_image_onto_mesh(
         k = 2 * int(round(0.004 * g_res)) + 1
         gap = (cv2.morphologyEx(solid, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))) > 0
                ) & (solid == 0) & (g_face > 0)
+        gap &= cv2.resize(shadow.astype(np.uint8), (g_res, g_res), interpolation=cv2.INTER_NEAREST) == 0
         gap_faces = np.unique(g_face[gap]) - 1
         gap = cv2.dilate(gap.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
         g_far = np.where(g_face > 0, g_far, np.float32(1e9))

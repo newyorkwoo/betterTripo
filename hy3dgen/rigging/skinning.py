@@ -180,6 +180,39 @@ def _erode(x):
     return ~_dilate(~x)
 
 
+def _arm_voxels(occ, thick, idx, ctr, skeleton, skin):
+    """The arms with their surface layer. A strand that touches a sleeve would otherwise spread over that thin
+    layer, down the forearm and into the hand, and the arm would follow the head. On the shoulder, where hair
+    really does lie, only the skin of the thick part itself is taken."""
+    out = torch.zeros_like(occ)
+    pos = skeleton.positions
+    height = float(np.ptp(pos[:, 1]))
+    top, upper, lower = [], [], []
+    for j, end in skeleton.segments:
+        name = skeleton.names[j]
+        a, b = np.asarray(pos[j], np.float32), np.asarray(pos[end], np.float32)
+        if 'UpperArm' in name:
+            top.append((a, a + 0.35 * (b - a)))
+            upper.append((a + 0.35 * (b - a), b))
+        elif any(k in name for k in ('LowerArm', 'Hand', 'Thumb', 'Index', 'Middle', 'Ring', 'Pinky')):
+            lower.append((a, b))
+    if not upper or not lower:
+        return out
+
+    def within(segments, reach):
+        a, b = (torch.as_tensor(np.stack(q), device=ctr.device) for q in zip(*segments))
+        near = torch.zeros_like(occ)
+        for s in range(0, len(ctr), 1 << 19):
+            i = idx[s:s + (1 << 19)][point_segment_distance(ctr[s:s + (1 << 19)], a, b)[0].min(1).values < reach * height]
+            near[i[:, 0], i[:, 1], i[:, 2]] = True
+        return near
+
+    core = within(upper + lower, 0.045) & thick
+    for _ in range(skin):
+        core = _dilate(core)
+    return (core | within(lower, 0.03) | _dilate(within(top, 0.06) & thick)) & occ
+
+
 @torch.no_grad()
 def hair_voxels(occ, origin, pitch, skeleton, thin_depth: int = 3, head_scale: float = 0.6, max_iters: int = 600):
     """Voxels of hair (and other thin pieces hanging off the head).
@@ -210,7 +243,7 @@ def hair_voxels(occ, origin, pitch, skeleton, thin_depth: int = 3, head_scale: f
     r = head_scale * float((b - a).norm())
     sel = d < r
     near[idx[sel, 0], idx[sel, 1], idx[sel, 2]] = True
-    allowed = thin | near
+    allowed = (thin & ~_arm_voxels(occ, opened, idx, ctr, skeleton, thin_depth + 1)) | near
     H = near.clone()
     for it in range(max_iters):
         nxt = _dilate(H) & allowed
@@ -555,6 +588,9 @@ def linear_blend_skinning(verts: torch.Tensor, joint_idx: torch.Tensor, weights:
 def winding_number(points: torch.Tensor, verts: torch.Tensor, faces: torch.Tensor,
                    face_chunk: int = 1 << 18) -> torch.Tensor:
     """Generalised winding number (Jacobson et al. 2013): ~1 inside a closed mesh, ~0 outside."""
+    batch = max(1, (1 << 24) // max(1, min(face_chunk, faces.shape[0])))  # points x faces per step: bounds the memory
+    if points.shape[0] > batch:
+        return torch.cat([winding_number(p, verts, faces, face_chunk) for p in points.split(batch)])
     total = torch.zeros(points.shape[0], dtype=torch.float32, device=points.device)
     for s in range(0, faces.shape[0], face_chunk):
         f = faces[s:s + face_chunk]

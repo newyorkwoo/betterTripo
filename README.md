@@ -246,6 +246,30 @@ python3 gradio_app.py --model_path tencent/Hunyuan3D-2mv --subfolder hunyuan3d-d
 python3 gradio_app.py --model_path tencent/Hunyuan3D-2 --subfolder hunyuan3d-dit-v2-0-turbo --texgen_model_path tencent/Hunyuan3D-2 --low_vram_mode --enable_flashvdm
 ```
 
+### Optional shape engine: TRELLIS.2
+
+[TRELLIS.2](https://github.com/microsoft/TRELLIS.2) (Microsoft, MIT) models finer detail than Hunyuan3D-2mv, such as
+separate armour plates and fingers. It is not part of this repository. On an Apple silicon Mac, install it once
+(about 11 GB, 9.4 GB of it weights):
+
+```bash
+bash hy3dgen/trellis2/setup.sh
+```
+
+After a restart the app offers it under 形狀模型 and selects it; Hunyuan3D stays available there or with
+`--shape_engine hunyuan`. It uses the front, back and one side picture, or the front alone, and returns a closed mesh
+of up to 100,000 triangles, which the paint model, rigging and production pack take over. On an M4 Pro the shape takes
+5 to 8 minutes. The engine runs as a separate program with about 6 GB of graphics memory, and the app unloads its own
+models meanwhile. Without the app:
+
+```bash
+python -m hy3dgen.trellis2 --front front.png --back back.png --right right.png --out shape.glb
+```
+
+The pictures need a transparent background. The image encoder is Meta's DINOv3: read its
+[licence](https://ai.meta.com/resources/models-and-libraries/dinov3-license/) before commercial use. Set
+`TRELLIS2_HOME` to install and look for the engine somewhere other than `~/.cache/hy3dgen/trellis2`.
+
 ### API Server
 
 You could launch an API server locally, which you could post web request for Image/Text to 3D, Texturing existing mesh,

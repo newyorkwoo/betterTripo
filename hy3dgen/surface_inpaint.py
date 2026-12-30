@@ -171,7 +171,7 @@ def _diffuse_regions(pos, normals, edges, known, col, colours):
     out = _diffuse(pos, normals, edges, known, values)
     share = np.maximum(out[:, :k], 0)
     shade = np.stack([out[:, k * (c + 1):k * (c + 2)] for c in range(3)], 2) / np.maximum(share, 1e-9)[..., None]
-    pick = share ** 6
+    pick = (share / np.maximum(share.max(1, keepdims=True), 1e-9)) ** 12  # a narrow edge, not a grey ramp
     pick /= np.maximum(pick.sum(1, keepdims=True), 1e-30)
     return np.where(known[:, None], col, np.clip((pick[..., None] * shade).sum(1), 0, 1))
 
