@@ -69,6 +69,8 @@ def _retopo(work, target_quads, **job):
     QuadriFlow now and then ruins a patch, depending on the exact count. Puffing up thin parts saves strands that
     overlap, but on simple shapes it only takes faces away from the rest."""
     tries = ((1.0, True), (0.93, True), (1.0, False))
+    if job.get('keep_parts'):  # the body alone is what can go wrong, and it does so by chance
+        tries += ((1.05, True), (0.88, True), (0.97, True))
     dirs = [os.path.join(work, f'retopo{i}') for i in range(len(tries))]
     for d in dirs:
         os.makedirs(d, exist_ok=True)
@@ -78,7 +80,7 @@ def _retopo(work, target_quads, **job):
             return _retopo_once(d, target_quads=int(how[0] * target_quads), thicken=how[1], **job)
         except Exception as e:  # one good result is enough
             return e
-    with ThreadPoolExecutor(len(tries)) as pool:
+    with ThreadPoolExecutor(3) as pool:
         reps = list(pool.map(run, dirs, tries))
     good = [i for i, r in enumerate(reps) if not isinstance(r, Exception)]
     if not good:
@@ -388,10 +390,11 @@ def _viewer_page(out_dir, glb):
 def build_production_asset(source, out_dir, target_quads=10000, texture_size=2048, rig_type='none',
                            skeleton_preset='mixamo', formats=FORMATS, lod_ratios=(0.5, 0.25, 0.1),
                            print_height_mm=150.0, clips=('run', 'jump', 'roll'), make_zip=True, progress=None,
-                           clean_texture=False):
+                           clean_texture=False, keep_parts=False):
     """Build the asset pack and return its report. ``source`` is a path or a trimesh object.
 
-    ``clean_texture`` first removes the colour specks of models textured by older versions."""
+    ``clean_texture`` first removes the colour specks of models textured by older versions.
+    ``keep_parts`` leaves light closed pieces beside the body, such as modelled locks or ear pieces, as they are."""
     unknown = set(formats) - set(FORMATS)
     if unknown:
         raise ValueError(f'Unknown formats: {sorted(unknown)}')
@@ -421,7 +424,8 @@ def build_production_asset(source, out_dir, target_quads=10000, texture_size=204
 
         say(0.05, 'Quad retopology')
         t = time.time()
-        report = _retopo(work, source=os.path.abspath(src), target_quads=int(target_quads), **common)
+        report = _retopo(work, source=os.path.abspath(src), target_quads=int(target_quads),
+                         keep_parts=bool(keep_parts), **common)
         times['retopology'] = time.time() - t
 
         t = time.time()

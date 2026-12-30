@@ -114,6 +114,40 @@ def shells(obj):
     return sorted(groups.values(), key=len, reverse=True)
 
 
+def keep_only(obj, vertices):
+    import bmesh
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    bmesh.ops.delete(bm, geom=[v for v in bm.verts if v.index not in vertices], context='VERTS')
+    bm.to_mesh(obj.data)
+    bm.free()
+
+
+def split_light_pieces(high):
+    """Take closed, light pieces out of the remeshing: (rest, parts), or (high, None) if there are none."""
+    faces = np.zeros(len(high.data.vertices), int)
+    v, f = tri_arrays(high)
+    np.add.at(faces, f[:, 0], 1)
+    pieces = shells(high)
+    light = [g for g in pieces[1:] if 100 <= faces[g].sum() <= 0.1 * JOB['target_quads']]
+    if not light:
+        return high, None
+    chosen = {i for g in light for i in g}
+    parts, rest = duplicate(high, 'parts'), duplicate(high, 'rest')
+    keep_only(parts, chosen)
+    keep_only(rest, set(range(len(faces))) - chosen)
+    parts.data.materials.clear()
+    while parts.data.uv_layers:
+        parts.data.uv_layers.remove(parts.data.uv_layers[0])
+    if not is_closed(parts):
+        for o in (parts, rest):
+            bpy.data.objects.remove(o)
+        return high, None
+    edit_mesh(parts, fix_normals, bpy.ops.mesh.tris_convert_to_quads)
+    REPORT['parts_kept'] = len(light)
+    return rest, parts
+
+
 def drop_new_crumbs(low, source_shells):
     """Remeshing breaks thin strands into floating crumbs; the source had fewer pieces than that."""
     import bmesh
@@ -355,7 +389,12 @@ def stage_retopo():
     smooth(high)
     REPORT['source'] = topology(high)
 
-    low = quad_remesh(high, size)
+    body, parts = split_light_pieces(high) if JOB.get('keep_parts') else (high, None)
+    low = quad_remesh(body, size)
+    if parts:
+        activate(low, parts)
+        bpy.ops.object.join()
+        bpy.data.objects.remove(body)
     smooth(low)
     REPORT['low'] = topology(low)
     REPORT['lost_surface_pct'] = lost_surface(high, low, size)

@@ -6,6 +6,7 @@ import unittest
 
 import numpy as np
 import trimesh
+from scipy.spatial import cKDTree
 
 from hy3dgen.production import build_production_asset, find_blender, joint_part
 from hy3dgen.rigging.geodesic import solve
@@ -530,6 +531,22 @@ class Tools(unittest.TestCase):
         self.assertEqual(rep['low']['boundary_edges'], 0)
         self.assertEqual(trimesh.Trimesh(low['vertices'], low['faces']).euler_number, m.euler_number)
 
+    def test_retopology_leaves_modelled_parts_alone(self):
+        from hy3dgen.production import _retopo
+        body = trimesh.creation.icosphere(subdivisions=5, radius=0.8)
+        part = trimesh.creation.torus(0.2, 0.05, major_sections=24, minor_sections=8)
+        part.apply_translation([0, 0, 1.2])
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, 'm.glb')
+            trimesh.util.concatenate([body, part]).export(src)
+            rep = _retopo(tmp, source=src, target_quads=4000, keep_parts=True)
+            low = np.load(os.path.join(tmp, 'low.npz'))
+        self.assertEqual(rep['parts_kept'], 1)
+        self.assertEqual(rep['low']['boundary_edges'], 0)
+        v = low['vertices']
+        kept = v[v[:, 2] > 0.95]
+        self.assertEqual(len(kept), len(part.vertices))
+        self.assertLess(cKDTree(part.vertices).query(kept)[0].max(), 1e-5)
 
 
 @unittest.skipUnless(find_blender(), 'Blender not installed')
