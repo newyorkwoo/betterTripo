@@ -201,14 +201,41 @@ def _diffuse(pos, normals, edges, known, col):
     return fill
 
 
+def _fill_pockets(pos, normals, edges, area, known, col, radius, max_area=2e-4):
+    """Colour what a lock of hair or a strap just hid from the same surface beside it: close by, in the same
+    plane and facing the same way. Diffusion would bring in the colour of the lock where the two touch."""
+    e = edges[~known[edges].any(1)]
+    lab = connected_components(sp.coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), (len(pos),) * 2), directed=False)[1]
+    small = np.bincount(lab, area * ~known, lab.max() + 1)[lab] < max_area * area.sum()
+    src, dst = np.where(known)[0], np.where(~known & small)[0]
+    if not len(src) or not len(dst):
+        return known, col
+    dist, near = cKDTree(pos[src]).query(pos[dst], k=min(64, len(src)), distance_upper_bound=radius)
+    dist, near = dist.reshape(len(dst), -1), near.reshape(len(dst), -1)
+    ok = np.isfinite(dist)
+    near = src[np.where(ok, near, 0)]
+    step = pos[near] - pos[dst][:, None]
+    lift = np.abs((step * normals[dst][:, None]).sum(2)) + np.abs((step * normals[near]).sum(2))
+    ok &= ((normals[near] * normals[dst][:, None]).sum(2) > 0.75) & (lift < 0.5 * dist + 1e-4)
+    cost = np.where(ok, dist + 2 * lift, np.inf)
+    best = cost.argmin(1)
+    hit = np.isfinite(cost.min(1))
+    known, col = known.copy(), col.copy()
+    col[dst[hit]] = col[near[np.arange(len(dst)), best][hit]]
+    known[dst[hit]] = True
+    return known, col
+
+
 def surface_inpaint(texture, trust, vtx_pos, pos_idx, vtx_uv, uv_idx,
-                    min_island=1e-4, erode=0, max_stain=6e-4, min_contact=0.25, keep_seen=False, skip_rim=0, colours=0, return_known=False):
+                    min_island=1e-4, erode=0, max_stain=6e-4, min_contact=0.25, keep_seen=False, skip_rim=0, colours=0, pockets=0,
+                    return_known=False):
     """texture: HxWx3 float in [0, 1]; trust: HxW, 0 where no view saw the texel,
     up to 1 where one saw it head on; vtx_uv: glTF/OpenGL style, v pointing up.
 
     min_island is the smallest trusted patch worth keeping, as a fraction of the total area.
     keep_seen leaves every trusted texel exactly as it is and only fills the rest.
     skip_rim takes the fill colours from that many vertices inside the seen region, past an ink outline.
+    pockets > 0 first closes small hidden places from the same plane within that distance (share of the size).
     colours > 0 fills with whole regions of that many main colours instead of blending them (flat artwork).
     """
     tex = np.ascontiguousarray(texture, dtype=np.float32)
@@ -245,6 +272,9 @@ def surface_inpaint(texture, trust, vtx_pos, pos_idx, vtx_uv, uv_idx,
             break
         known = kept
     source = _clean(known, edges, area, n, 0, skip_rim) if skip_rim else known
+    if pockets:
+        closed, col = _fill_pockets(pos, normals, edges, area, known, col, pockets)
+        source = source | (closed & ~known)
     fill = _diffuse_regions(pos, normals, edges, source, col, colours) if colours else \
         _diffuse(pos, normals, edges, source, col)
     out = _compose(fid, bary, faces, tex, ok, fill.astype(np.float32), known.astype(np.float32), keep_seen)

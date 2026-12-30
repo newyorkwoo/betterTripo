@@ -149,12 +149,18 @@ def project_views_onto_mesh(mesh, views, strength: float = 1.0):
             mesh = project_front_image_onto_mesh(mesh, views[view], strength=strength, view=view,
                                                  covered=covered, spare_face=view in ('left', 'right')
                                                  and views.get('front') is not None)
+    if covered is not None:
+        # Slopes too steep for a clean print (the top of the chest) still show the right part of the drawing, only
+        # stretched. That beats guessing a colour.
+        if views.get('front') is not None:
+            mesh = project_front_image_onto_mesh(mesh, views['front'], strength=strength, covered=covered,
+                                                 normal_min=0.18, normal_full=0.35, rest_only=True)
     if covered is not None and strength >= 1 and views.get('front') is not None and views.get('back') is not None:
         from ...surface_inpaint import surface_inpaint
         faces = np.asarray(mesh.faces)
         out = surface_inpaint(np.asarray(_extract_texture(mesh), np.float32) / 255, (covered > 0.95).astype(np.float32),
                               np.asarray(mesh.vertices, np.float32), faces, np.asarray(mesh.visual.uv), faces, keep_seen=True,
-                              skip_rim=3, colours=8)
+                              skip_rim=3, colours=8, pockets=0.015)
         _set_texture(mesh, Image.fromarray(np.round(out * 255).astype(np.uint8)))
     return mesh
 
@@ -213,6 +219,50 @@ def _vertex_weights(verts, faces, nz, vis, normal_min, normal_full, close_rings=
     return np.where(turned, 0.0, np.where(near, w, 0.0)[inv])
 
 
+def _under_jaw(verts, faces, normals, region):
+    """The underside of the chin and jaw, up to where it meets the neck. No picture ever shows it.
+    Returns its vertices, and the same with the rim around them."""
+    (cx, cy, cz), rad = region
+    x, y, z = (verts - np.array([cx, cy, cz], np.float32)).T / rad
+    scale = max(float(np.ptp(verts, axis=0).max()), 1e-9)
+    inv = np.unique(np.round(verts / scale * 1e6).astype(np.int64), axis=0, return_inverse=True)[1].reshape(-1)
+    n = int(inv.max()) + 1
+    # The chin is where the middle of the face stops and the profile falls back to the neck.
+    chin, last = None, None
+    for level in np.arange(-0.2, -1.0, -0.05):
+        band = (np.abs(x) < 0.1) & (np.abs(y - level) < 0.05) & (z > -1.5)
+        if not band.any():
+            continue
+        ahead = z[band].max()
+        if last is not None and ahead < last - 0.15:
+            chin = level + 0.025
+            break
+        last = ahead
+    if chin is None:
+        return (np.zeros(len(verts), bool),) * 2
+    box = (np.abs(x) < 0.45) & (y < chin + 0.12 + 0.35 * np.abs(x)) & (y > chin - 0.35) & (z > -1.0)
+    down = np.zeros(n, bool)
+    np.logical_or.at(down, inv, box & (normals[:, 1] < -0.35) & (normals[:, 2] < 0.45))
+    skin = np.zeros(n, bool)  # the front of the chin, where the walk starts
+    np.logical_or.at(skin, inv, (np.abs(x) < 0.25) & (np.abs(y - chin - 0.05) < 0.1) & (z > last - 0.1) & (normals[:, 2] > 0.2))
+    f = inv[faces]
+    e = f[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2)
+    on = skin.copy()
+    while True:
+        new = on.copy()
+        new[e[on[e[:, 0]], 1]] = True
+        new[e[on[e[:, 1]], 0]] = True
+        new &= down | on
+        if (new == on).all():
+            break
+        on = new
+    under = on & down
+    ring = under.copy()  # and its edges, at the chin and in the fold at the neck
+    ring[e[under[e[:, 0]], 1]] = True
+    ring[e[under[e[:, 1]], 0]] = True
+    return under[inv], under[inv] | ((ring | on)[inv] & (y < chin + 0.12) & (y > chin - 0.1) & (z > -1.0))
+
+
 def _behind_edge(depth, solid, height_px, margin, gap):
     """Pixels that lie just behind the edge of something nearer (the thigh around a hanging hand).
 
@@ -238,6 +288,7 @@ def project_front_image_onto_mesh(
     view: str = 'front',
     covered: np.ndarray = None,
     spare_face: bool = False,
+    rest_only: bool = False,
 ):
     """Project ``image`` orthogonally onto the UV texels of ``mesh`` that face the given view.
 
@@ -245,6 +296,7 @@ def project_front_image_onto_mesh(
     character's own left side, so the face points to the left edge of the picture.
     ``spare_face`` keeps a side picture off the face, where its eye would land next to the one drawn in front.
     ``covered`` (height x width) collects how much of every texel is artwork.
+    ``rest_only`` leaves every texel alone that ``covered`` already counts as artwork.
 
     Uses Lanczos upscaling, gentle unsharp masking, and true bilinear sampling so
     anime eyes, highlights, nose, mouth, and bangs stay crisp and free of seam shadows.
@@ -350,13 +402,23 @@ def project_front_image_onto_mesh(
             if region is not None:
                 off = np.abs(verts - region[0]) / region[1]
                 hidden = hidden & (off[:, 0] > 0.55) & (off[:, 1] < 1.2)
+        if rest_only:  # a steep slope behind an edge (hair behind an arm) mostly shows what is in front of it
+            hidden = _behind_edge(z_front.astype(np.float32), f_front > 0, z_res, 0.02, 0.05 * height)[zy_v, zx_v]
         w_v = np.where(hidden, 0.0, w_v)
+        jaw = None
+        if view == 'front' and region is not None:
+            jaw, jaw_rim = _under_jaw(verts, faces, vnorms, region)
         # The ink around the figure belongs to its outline, not to the surface turning away there.
         depth_in = cv2.distanceTransform(np.pad((orig_rgba[:, :, 3] > 128).astype(np.uint8), 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
         k = 2 * int(0.012 * oh) + 1  # a thin strand is all rim: there the picture is all there is
         ink = ((depth_in < 0.006 * oh) & (cv2.dilate(depth_in, np.ones((k, k), np.uint8)) > 0.011 * oh)).astype(np.float32)
         rim = _bilinear_sample(ink, u_img_v * (ow - 1), v_img_v * (oh - 1)) > 0.5
         w_v = np.where(rim & (vnorms[:, 2] < 0.6), 0.0, w_v)
+        if jaw is not None and jaw.any():  # painted with the skin just above the edge of the chin
+            w_v = np.where(jaw_rim, 1.0, w_v)
+            v_img_v = np.where(jaw, v_img_v - 0.08 * region[1] / height, v_img_v).astype(np.float32)
+            u_mid = (region[0][0] - xmin) / max(xmax - xmin, 1e-6)
+            u_img_v = np.where(jaw, u_mid + 0.85 * (u_img_v - u_mid), u_img_v).astype(np.float32)
         # Hairline gaps in the picture (the fold behind the fringe, across an eye) show the old texture as
         # dark scratches. Whatever surface is visible there takes the artwork, however steep it is.
         g_res = max(z_res, 3072)
@@ -367,6 +429,7 @@ def project_front_image_onto_mesh(
         gap = (cv2.morphologyEx(solid, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))) > 0
                ) & (solid == 0) & (g_face > 0)
         gap &= cv2.resize(shadow.astype(np.uint8), (g_res, g_res), interpolation=cv2.INTER_NEAREST) == 0
+        gap &= not rest_only
         gap_faces = np.unique(g_face[gap]) - 1
         gap = cv2.dilate(gap.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
         g_far = np.where(g_face > 0, g_far, np.float32(1e9))
@@ -429,6 +492,8 @@ def project_front_image_onto_mesh(
                 sub_rgb[better] = _bilinear_sample(orig_rgb, fx[better], fy[better])
 
         alpha_blend = np.clip((proj_w[:, :, None] - 0.03) / 0.42, 0.0, 1.0) * float(np.clip(strength, 0.0, 1.0))
+        if rest_only and covered is not None:
+            alpha_blend = alpha_blend * (covered <= 0.95)[:, :, None]
         if covered is not None:
             np.maximum(covered, alpha_blend[..., 0], out=covered)
         blended = tex * (1.0 - alpha_blend) + proj_rgb * alpha_blend

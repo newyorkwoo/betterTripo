@@ -127,6 +127,55 @@ class Drawing(unittest.TestCase):
         self.assertTrue(out[:, 36:40].all() and out[:, 60:64].all())
         self.assertFalse(out[:, :30].any() or out[:, 70:].any())
 
+    def test_pocket_behind_a_strand_takes_the_colour_beside_it(self):
+        from hy3dgen.surface_inpaint import _edges, _fill_pockets
+        n = 41
+        x, y = [a.ravel() for a in np.meshgrid(np.linspace(0, 1, n), np.linspace(0, 1, n))]
+        pos = np.stack([x, y, 0 * x], 1)
+        a = (np.arange(n - 1)[:, None] * n + np.arange(n - 1)).ravel()
+        edges = _edges(np.concatenate([np.stack([a, a + 1, a + n], 1), np.stack([a + 1, a + n + 1, a + n], 1)]))
+        strand = np.stack([np.full(5, .5), np.linspace(.45, .55, 5), np.full(5, .02)], 1)  # red, just above
+        pos = np.r_[pos, strand]
+        normals = np.tile([0., 0, 1], (len(pos), 1))
+        col = np.r_[np.full((n * n, 3), .9), np.tile([.8, .1, .1], (5, 1))]
+        known = ~((np.abs(pos[:, 0] - .5) < .03) & (np.abs(pos[:, 1] - .5) < .06) & (pos[:, 2] == 0))
+        big = known & ~((pos[:, 0] < .3) & (pos[:, 2] == 0))
+        area = np.ones(len(pos))
+        done, out = _fill_pockets(pos, normals, edges, area, known, col * known[:, None], .1, max_area=.02)
+        self.assertTrue(done.all())
+        np.testing.assert_allclose(out[:n * n], .9)
+        done, _ = _fill_pockets(pos, normals, edges, area, big, col, .1, max_area=.02)
+        self.assertFalse(done[(pos[:, 0] < .3)].any())  # a large unseen area is left to the other fill
+
+    def test_underside_of_the_jaw_is_found_and_the_neck_is_not(self):
+        from hy3dgen.texgen.utils.front_projection import _under_jaw
+        head = trimesh.creation.box((1.2, 1.5, 1.2))
+        head.apply_translation((0, .25, -.6))
+        neck = trimesh.creation.cylinder(.3, 1.0, sections=24)
+        neck.apply_transform(trimesh.transformations.rotation_matrix(np.pi / 2, (1, 0, 0)))
+        neck.apply_translation((0, -.9, -.6))
+        m = trimesh.util.concatenate([head, neck])
+        for _ in range(4):
+            m = m.subdivide()
+        m = trimesh.Trimesh(m.vertices[m.faces].reshape(-1, 3), np.arange(len(m.faces) * 3).reshape(-1, 3), process=False)
+        v = np.asarray(m.vertices, np.float32)
+        got, _ = _under_jaw(v, np.asarray(m.faces), np.asarray(m.vertex_normals, np.float32), (np.zeros(3, np.float32), 1.0))
+        under = (np.abs(v[:, 1] + .5) < 1e-4) & (np.asarray(m.vertex_normals)[:, 1] < -.9) & (np.abs(v[:, 0]) < .44)
+        self.assertGreater(got[under & (v[:, 2] > -.9)].mean(), .9)
+        self.assertFalse(got[(v[:, 1] < -.55)].any())  # neck
+        self.assertFalse(got[(v[:, 1] > -.3)].any())   # mouth and above
+
+    def test_normals_are_smoothed_around_the_jaw_only(self):
+        from hy3dgen.production import _smooth_jaw
+        # two triangles in one atlas: one at the jaw, one far below
+        v = np.array([[0, .4, -.4], [.1, .4, -.4], [0, .4, -.5], [0, .4, -9], [.1, .4, -9], [0, .4, -9.1]])
+        uv = np.array([[0, 0], [.45, 0], [0, .45], [.55, .55], [1, .55], [.55, 1]])
+        f = np.array([[0, 1, 2], [3, 4, 5]])
+        rgb = np.full((64, 64, 3), (200, 128, 200), np.uint8)
+        out = _smooth_jaw(rgb, dict(vertices=v, faces=f, uv=uv, uv_faces=f), [[0, 0, 0], 1.0])
+        self.assertLessEqual(abs(int(out[60, 3, 0]) - 128), 1)
+        np.testing.assert_array_equal(out[25, 38], rgb[25, 38])
+
 
 if __name__ == '__main__':
     unittest.main()

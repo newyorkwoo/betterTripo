@@ -450,11 +450,12 @@ def apply_cut(low, cut):
     from mathutils.bvhtree import BVHTree
     solid = BVHTree.FromObject(bpy.data.objects['high'], bpy.context.evaluated_depsgraph_get())
 
-    def sticks_out(p):
+    def sticks_out(p, size):  # a small cap over a hollow stands off a little: still better than a hole
         at, n, _, d = solid.find_nearest(p)
-        return d > 0.02 * span and (p - at).dot(n) > 0
-    wide = [f for f in caps if max(e.calc_length() for e in f.edges) > span
-            or any(sticks_out(p) for p in [f.calc_center_median()] + [(a.co + b.co) / 2 for a, b in
+        return d > max(0.02 * span, 0.35 * size) and (p - at).dot(n) > 0
+    longest = {f: max(e.calc_length() for e in f.edges) for f in caps}
+    wide = [f for f in caps if longest[f] > span
+            or any(sticks_out(p, min(longest[f], 0.25 * span)) for p in [f.calc_center_median()] + [(a.co + b.co) / 2 for a, b in
                                                                       (e.verts for e in f.edges)])]
     REPORT['caps_dropped'] = len(wide)
     bmesh.ops.delete(bm, geom=wide, context='FACES_ONLY')
@@ -631,13 +632,13 @@ def stage_bake():
         return img, px.reshape(-1, 4)
 
     # Where strands lie on top of each other, rays starting far out hit the one above. So look close to the
-    # surface first and only go further out where nothing was found.
+    # surface first and only go further out, step by step, where nothing was found (the collar is close to the jaw).
     maps = (('basecolor', 'EMIT', 1, 'sRGB', 'Base Color', (0.8, 0.8, 0.8, 1)),
             ('roughness', 'EMIT', 1, 'Non-Color', 'Roughness', 0.5),
             ('metallic', 'EMIT', 1, 'Non-Color', 'Metallic', 0.0),
             ('normal', 'NORMAL', 1, 'Non-Color'))
     done = {}
-    for cage in (0.2 * JOB['cage'], JOB['cage']):
+    for cage in (0.2 * JOB['cage'], 0.45 * JOB['cage'], JOB['cage']):
         found = {m[0]: bake(*m, cage=cage) for m in maps}
         if done:
             miss = ~np.any([done[n][1][:, :3].any(1) for n in ('basecolor', 'roughness', 'metallic')], axis=0)

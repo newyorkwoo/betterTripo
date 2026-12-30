@@ -249,6 +249,29 @@ def _repair_normals(rgb, min_z=0.3):
     return np.where(w > 1e-3, fixed, rgb)
 
 
+def _smooth_jaw(rgb, d, face):
+    """Fade the normal map out where jaw and neck meet. Bake rays pick either side of that fold at random, which
+    lights the skin in jagged patches; the surface of the low mesh is all the shape the skin has there."""
+    import cv2
+    from ..surface_inpaint import _raster
+    centre, rad = np.asarray(face[0], float), float(face[1])
+    centre = centre + [0, -0.5 * rad, -0.45 * rad]
+    pos = np.stack([d['vertices'][:, 0], d['vertices'][:, 2], -d['vertices'][:, 1]], 1)  # Blender is Z-up
+    near = np.clip((0.95 - np.linalg.norm(pos - centre, axis=1) / rad) / 0.25, 0, 1)
+    size, uv = rgb.shape[0], d['uv']
+    fid, bary = _raster((np.c_[uv[:, 0], 1 - uv[:, 1]] * (size - 1))[d['uv_faces']].astype(np.float64), size, size)
+    f = d['faces'][np.maximum(fid, 0)]
+    w = near[f[..., 0]] * bary[..., 0] + near[f[..., 1]] * bary[..., 1] + near[f[..., 2]] * (1 - bary.sum(-1))
+    lab = cv2.distanceTransformWithLabels((fid < 0).astype(np.uint8), cv2.DIST_L2, 5,
+                                          labelType=cv2.DIST_LABEL_PIXEL)[1]
+    share = np.zeros(lab.max() + 1, np.float32)
+    share[lab[fid >= 0]] = w[fid >= 0]
+    w = share[lab][..., None]  # the gutter goes with its chart, or the seams show as thin lines
+    n = (rgb.astype(np.float32) / 127.5 - 1) * (1 - w) + np.float32([0, 0, 1]) * w
+    n /= np.maximum(np.linalg.norm(n, axis=-1, keepdims=True), 1e-6)
+    return np.where(w > 0, np.clip(np.round((n + 1) * 127.5), 0, 255), rgb).astype(np.uint8)
+
+
 def _off_colour(rgb, hair, fid=None, faces=None):
     """Texels on hair that are painted in some other colour: the drawing had the suit or armour there.
 
@@ -300,7 +323,7 @@ def _repair_colours(tex, hit, d, hair):
     return surface_inpaint(out, inside.astype(np.float32), v, f, uv, uv_f, keep_seen=True, min_island=0, max_stain=0)
 
 
-def _repair_maps(work, cut_file=None, ao_floor=0.35):
+def _repair_maps(work, cut_file=None, face=None, ao_floor=0.35):
     import cv2
     from PIL import Image
     from ..surface_inpaint import surface_inpaint
@@ -332,7 +355,10 @@ def _repair_maps(work, cut_file=None, ao_floor=0.35):
             tex = np.asarray(Image.open(g).convert('RGB'), np.float32) / 255
             tex = surface_inpaint(tex, hit, d['vertices'], d['faces'], d['uv'], d['uv_faces'], keep_seen=True)
             Image.fromarray(np.round(tex * 255).astype(np.uint8)).convert(mode).save(g)
-    Image.fromarray(_repair_normals(np.asarray(Image.open(f).convert('RGB')))).save(f)
+    normals = _repair_normals(np.asarray(Image.open(f).convert('RGB')))
+    if face is not None:
+        normals = _smooth_jaw(normals, d, face)
+    Image.fromarray(normals).save(f)
     # Faces buried where locks cross bake to pure black; real crevices never need to be that dark.
     f = os.path.join(work, 'ao.png')
     Image.fromarray(np.maximum(np.asarray(Image.open(f).convert('L')), int(ao_floor * 255)).astype(np.uint8)).save(f)
@@ -411,7 +437,7 @@ def build_production_asset(source, out_dir, target_quads=10000, texture_size=204
             bake = pool.submit(_run_blender, 'bake', work, cage=0.015, ao_samples=16, cut=cut_file, **common)
             print_files, report['print'] = _export_print(work, out_dir, formats, float(print_height_mm))
             report.update(bake.result())
-        _repair_maps(work, cut_file)
+        _repair_maps(work, cut_file, common.get('face'))
         _pack_orm(work)
         times['bake'] = time.time() - t
 
