@@ -299,7 +299,7 @@ class Unwarp:
 
 
 def lost_surface(high, low, size):
-    """Percentage of the high mesh's area with no matching surface of the low mesh nearby."""
+    """Percentage of the first mesh's area with no matching surface of the second one nearby."""
     from mathutils.bvhtree import BVHTree
     v, f = tri_arrays(low)
     v = v.astype(np.float64)
@@ -398,6 +398,7 @@ def stage_retopo():
     smooth(low)
     REPORT['low'] = topology(low)
     REPORT['lost_surface_pct'] = lost_surface(high, low, size)
+    REPORT['extra_surface_pct'] = lost_surface(low, high, size)  # webs, such as between an arm and the body
 
     v, f = tri_arrays(low)
     owner = np.array([t.polygon_index for t in low.data.loop_triangles])

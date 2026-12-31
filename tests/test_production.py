@@ -548,6 +548,60 @@ class Tools(unittest.TestCase):
         self.assertEqual(len(kept), len(part.vertices))
         self.assertLess(cKDTree(part.vertices).query(kept)[0].max(), 1e-5)
 
+    def test_retopology_prefers_the_try_without_webs(self):
+        from unittest import mock
+        from hy3dgen import production
+        # lost, extra: the second loses least but has grown a web, such as an arm fused to the body
+        scores = {1000: (3.0, 0.5), 930: (0.5, 6.0), 1050: (1.5, 0.6)}
+
+        def fake(work, target_quads, thicken, **job):
+            lost, extra = scores.get(target_quads, (9.0, 9.0))
+            with open(os.path.join(work, 'who.txt'), 'w') as f:
+                f.write(str(target_quads))
+            return {'method': 'quadriflow', 'lost_surface_pct': lost, 'extra_surface_pct': extra}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(production, '_retopo_once', fake):
+            rep = production._retopo(tmp, target_quads=1000, keep_parts=True)
+            with open(os.path.join(tmp, 'who.txt')) as f:
+                self.assertEqual(f.read(), '1050')
+            self.assertEqual(os.listdir(tmp), ['who.txt'])
+        self.assertEqual((rep['lost_surface_pct'], rep['extra_surface_pct']), (1.5, 0.6))
+        self.assertIn((0.5, 6.0), rep['tries'])
+
+    @unittest.skipUnless(find_blender(), 'needs Blender')
+    def test_surface_score_sees_a_web_between_two_limbs(self):
+        import ast
+        import json
+        import subprocess
+        from hy3dgen import production
+        with open(production._WORKER, encoding='utf-8') as f:
+            tree = ast.parse(f.read())
+        funcs = [ast.unparse(n) for n in tree.body
+                 if isinstance(n, ast.FunctionDef) and n.name in ('tri_arrays', 'lost_surface')]
+        self.assertEqual(len(funcs), 2)
+        limbs = [trimesh.creation.box((0.3, 0.3, 2)).apply_translation((x, 0, 0)) for x in (-0.4, 0.4)]
+        web = trimesh.creation.box((0.5, 0.02, 1))
+        apart, fused = [trimesh.util.concatenate(m).subdivide().subdivide().subdivide() for m in (limbs, limbs + [web])]
+        with tempfile.TemporaryDirectory() as tmp:
+            script, out = os.path.join(tmp, 's.py'), os.path.join(tmp, 'out.json')
+            with open(script, 'w', encoding='utf-8') as f:
+                f.write('import bpy, json\nimport numpy as np\n' + '\n'.join(funcs) + f"""
+def obj(v, f):
+    m = bpy.data.meshes.new('m')
+    m.from_pydata(v, [], f)
+    m.update()
+    return bpy.data.objects.new('m', m)
+a = obj({apart.vertices.tolist()}, {apart.faces.tolist()})
+b = obj({fused.vertices.tolist()}, {fused.faces.tolist()})
+json.dump([lost_surface(a, b, 2.0), lost_surface(b, a, 2.0)], open({out!r}, 'w'))
+""")
+            p = subprocess.run([find_blender(), '-b', '--factory-startup', '--python-exit-code', '1', '-P', script],
+                               capture_output=True, text=True, timeout=120)
+            self.assertEqual(p.returncode, 0, (p.stdout + p.stderr)[-2000:])
+            with open(out) as f:
+                lost, extra = json.load(f)
+        self.assertLess(lost, 0.1)
+        self.assertAlmostEqual(extra, 100 * web.area / fused.area, delta=1.5)
+
 
 @unittest.skipUnless(find_blender(), 'Blender not installed')
 class Pipeline(unittest.TestCase):

@@ -70,7 +70,7 @@ def _retopo(work, target_quads, **job):
     overlap, but on simple shapes it only takes faces away from the rest."""
     tries = ((1.0, True), (0.93, True), (1.0, False))
     if job.get('keep_parts'):  # the body alone is what can go wrong, and it does so by chance
-        tries += ((1.05, True), (0.88, True), (0.97, True))
+        tries += ((1.05, True), (0.88, True), (0.97, True), (1.1, True), (0.9, True), (1.02, True))
     dirs = [os.path.join(work, f'retopo{i}') for i in range(len(tries))]
     for d in dirs:
         os.makedirs(d, exist_ok=True)
@@ -85,7 +85,9 @@ def _retopo(work, target_quads, **job):
     good = [i for i, r in enumerate(reps) if not isinstance(r, Exception)]
     if not good:
         raise reps[0]
-    best = min(good, key=lambda i: ('quadriflow' not in reps[i]['method'], reps[i]['lost_surface_pct']))
+    best = min(good, key=lambda i: ('quadriflow' not in reps[i]['method'],
+                                    reps[i]['lost_surface_pct'] + reps[i]['extra_surface_pct']))
+    reps[best]['tries'] = [(reps[i]['lost_surface_pct'], reps[i]['extra_surface_pct']) for i in good]
     shutil.copytree(dirs[best], work, dirs_exist_ok=True)
     for d in dirs:
         shutil.rmtree(d)
