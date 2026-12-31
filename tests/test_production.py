@@ -141,10 +141,9 @@ class Tools(unittest.TestCase):
             t = np.clip(((grid - a) @ (b - a)) / ((b - a) @ (b - a)), 0, 1)
             return np.linalg.norm(grid - a - t[..., None] * (b - a), axis=-1) - r
         depth = {'Index': .045, 'Middle': .015, 'Ring': -.015, 'Pinky': -.045}
-        sdf = np.minimum.reduce([rod([0, .55, 0], [0, .42, 0], .03), rod([0, .42, -.045], [0, .42, .045], .02),
-                                 rod([0, .5, 0], [0, .44, .1], .012)]
-                                + [rod([0, .42, z], [0, .28, z], .009) for z in depth.values()])
-        verts, faces, _, _ = marching_cubes(sdf, 0)
+        palm = np.minimum.reduce([rod([0, .55, 0], [0, .42, 0], .03), rod([0, .42, -.045], [0, .42, .045], .02)]
+                                 + [rod([0, .42, z], [0, .28, z], .009) for z in depth.values()])
+        verts, faces, _, _ = marching_cubes(np.minimum(palm, rod([0, .5, 0], [0, .44, .1], .012)), 0)
         V, F, n, names, pos = [], [], 0, ['Hips'], [[0, 1., 0]]
         for s, k in ((1, 'L'), (-1, 'R')):
             V.append(verts * h + grid[0, 0, 0] + [s * .5, 0, 0])
@@ -160,6 +159,17 @@ class Tools(unittest.TestCase):
             for name, z in depth.items():
                 for part in ('1', '2', 'end'):
                     self.assertLess(abs(out.positions[out.index(f'{side}_{name}_{part}')][2] - z), 0.01)
+        # the thumb parts from the palm above the wrist joint: it still belongs to the hand
+        thumb = np.minimum(rod([0, .54, 0], [0, .50, .1], .012), rod([0, .50, .1], [0, .38, .1], .012))
+        verts, faces, _, _ = marching_cubes(np.minimum(palm, thumb), 0)
+        V = np.concatenate([verts * h + grid[0, 0, 0] + [x, 0, 0] for x in (.5, -.5)])
+        F = np.concatenate([faces, faces + len(verts)])
+        for wrist in (.50, .48, .46):
+            sk.positions[[1, 3], 1] = wrist
+            low = add_mitten_fingers(sk, V, F)
+            self.assertTrue(low is not None and low.meta['include_fingers'], wrist)
+            for side in 'LR':
+                self.assertGreater(low.positions[low.index(f'{side}_Thumb_end')][2], 0.08)
 
     def test_elbow_bends_at_the_joint_only(self):
         from hy3dgen.rigging.skeleton import Skeleton
