@@ -394,7 +394,9 @@ def add_mitten_fingers(skeleton, V, F):
             wrist_side = order[:2][size[order[:2]] >= 6]
             if len(wrist_side) == 2:
                 parts = [np.nonzero(m & (lab == c))[0] for c in wrist_side]
-                if min(np.ptp(t[p]) for p in parts) > 0.009 * H and min(map(len, parts)) > 0.06 * m.sum():
+                # the rim of a cuff ends right below the wrist, a thumb reaches well along the hand
+                if (min(np.ptp(t[p]) for p in parts) > 0.009 * H and min(map(len, parts)) > 0.06 * m.sum()
+                        and min(t[p].max() for p in parts) > 0.28 * length):
                     found = level, sorted(parts, key=lambda p: t[p].max())
                     break
         if found is None:

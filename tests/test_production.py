@@ -170,6 +170,16 @@ class Tools(unittest.TestCase):
             self.assertTrue(low is not None and low.meta['include_fingers'], wrist)
             for side in 'LR':
                 self.assertGreater(low.positions[low.index(f'{side}_Thumb_end')][2], 0.08)
+        # the rim of a cuff next to the wrist is no thumb
+        rim = np.minimum(rod([0, .56, 0], [0, .56, -.058], .018), rod([0, .56, -.058], [0, .50, -.058], .018))
+        verts, faces, _, _ = marching_cubes(np.minimum.reduce([palm, rim, rod([0, .5, 0], [0, .44, .1], .012)]), 0)
+        V = np.concatenate([verts * h + grid[0, 0, 0] + [x, 0, 0] for x in (.5, -.5)])
+        F = np.concatenate([faces, faces + len(verts)])
+        sk.positions[[1, 3], 1] = .54
+        cuff = add_mitten_fingers(sk, V, F)
+        self.assertTrue(cuff.meta['include_fingers'])
+        for side in 'LR':
+            self.assertGreater(cuff.positions[cuff.index(f'{side}_Thumb_end')][2], 0.08)
 
     def test_elbow_bends_at_the_joint_only(self):
         from hy3dgen.rigging.skeleton import Skeleton
