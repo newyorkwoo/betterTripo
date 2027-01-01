@@ -474,6 +474,27 @@ class Tools(unittest.TestCase):
         self.assertEqual(moved([5, 16]), 0)    # over a face it shares a corner with: the colours meet there anyway
         self.assertEqual(moved([-2, 19]), 1)   # the tip lies on the far face
 
+    def test_slivers_do_not_tilt_the_light_and_edges_stay_sharp(self):
+        import ast, math
+        path = os.path.join(os.path.dirname(__file__), '..', 'hy3dgen', 'production', 'blender_worker.py')
+        tree = ast.parse(open(path, encoding='utf-8').read())
+        space = dict(np=np, math=math)
+        exec(compile(ast.Module([n for n in tree.body if isinstance(n, ast.FunctionDef)
+                                 and n.name == 'corner_normals'], []), path, 'exec'), space)
+        # a large floor quad, a low step of 40 degrees along its edge, and a wall standing on another edge
+        v = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [1.008, 0, .0067], [1.008, 1, .0067],
+                      [0, 1, 1], [1, 1, 1]], float)
+        faces = [(0, 1, 2, 3), (1, 4, 5, 2), (3, 2, 7, 6)]
+        loops = np.array([c for f in faces for c in f])
+        n = space['corner_normals'](v, loops, np.array([0, 4, 8, 12]), 50.0)
+        np.testing.assert_allclose(np.linalg.norm(n, axis=1), 1, atol=1e-9)
+        self.assertGreater(n[:4, 2].min(), 0.999)               # the floor stays flat beside the step
+        self.assertGreater(n[4:8][[0, 3], 2].min(), 0.999)      # and the step joins it smoothly
+        np.testing.assert_allclose(n[8:], [[0, -1, 0]] * 4, atol=1e-9)  # the wall keeps its own light
+        soft = space['corner_normals'](v, loops, np.array([0, 4, 8, 12]), 180.0)
+        self.assertLess(soft[3, 2], 0.8)                        # without the limit the corner is rounded
+        np.testing.assert_allclose(space['corner_normals'](v, loops, np.array([0, 4, 8, 12]), 50.0, chunk=5), n)
+
     def test_unseen_texture_is_filled_along_the_surface(self):
         # Two balls share an atlas: a blue one with an unseen side, next to it a red one.
         import xatlas

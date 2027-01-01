@@ -49,6 +49,55 @@ def smooth(obj):
     obj.data.polygons.foreach_set('use_smooth', [True] * len(obj.data.polygons))
 
 
+def corner_normals(v, loop_vert, loop_start, angle=50.0, chunk=400_000):
+    """Shading normal per face corner. Faces round a vertex count by size, so a sliver does not tilt the
+    light on the large faces beside it, and only faces that turn less than ``angle`` degrees from the
+    corner's own face count at all, so modelled edges stay sharp."""
+    nf = len(loop_start) - 1
+    face = np.repeat(np.arange(nf), np.diff(loop_start))
+    loops = np.arange(len(loop_vert))
+    nxt, prv = loops + 1, loops - 1
+    nxt[loop_start[1:] - 1] = loop_start[:-1]
+    prv[loop_start[:-1]] = loop_start[1:] - 1
+    p = v[loop_vert].astype(np.float64)
+    # twice the area vector of a polygon, measured from its first corner to keep precision
+    rel = p - p[loop_start[:-1]][face]
+    area = np.stack([np.bincount(face, c, nf) for c in np.cross(rel, rel[nxt]).T], 1)
+    size = np.linalg.norm(area, axis=1)
+    fn = area / np.maximum(size, 1e-30)[:, None]
+    a, b = p[nxt] - p, p[prv] - p
+    turn = np.arccos(np.clip((a * b).sum(1) / np.maximum(np.linalg.norm(a, axis=1) * np.linalg.norm(b, axis=1),
+                                                         1e-30), -1, 1))
+    weight = turn * size[face]
+    order = np.argsort(loop_vert, kind='stable')
+    count = np.bincount(loop_vert, minlength=len(v))
+    first = np.cumsum(count) - count
+    out, limit = fn[face].copy(), math.cos(math.radians(angle))
+    for s in range(0, len(loops), chunk):
+        me = loops[s:s + chunk]
+        n = count[loop_vert[me]]
+        i = np.repeat(np.arange(len(me)), n)
+        step = np.arange(len(i)) - np.repeat(np.cumsum(n) - n, n)
+        j = order[first[loop_vert[me]][i] + step]
+        w = weight[j] * ((fn[face[me]][i] * fn[face[j]]).sum(1) > limit)
+        total = np.stack([np.bincount(i, w * fn[face[j], k], len(me)) for k in range(3)], 1)
+        length = np.linalg.norm(total, axis=1)
+        ok = length > 1e-30
+        out[me[ok]] = total[ok] / length[ok, None]
+    return out
+
+
+def shade(obj, angle=50.0):
+    me = obj.data
+    smooth(obj)
+    v, lv = np.empty(len(me.vertices) * 3, np.float32), np.empty(len(me.loops), np.int32)
+    start = np.empty(len(me.polygons), np.int32)
+    me.vertices.foreach_get('co', v)
+    me.loops.foreach_get('vertex_index', lv)
+    me.polygons.foreach_get('loop_start', start)
+    me.normals_split_custom_set(corner_normals(v.reshape(-1, 3), lv, np.r_[start, len(lv)], angle).tolist())
+
+
 def duplicate(obj, name):
     new = obj.copy()
     new.data = obj.data.copy()
@@ -615,6 +664,9 @@ def stage_bake():
     if JOB.get('cut'):
         apply_cut(low, np.load(JOB['cut']))
     unwrap(low)
+    # A remeshed surface only follows the source: its edges are soft and the normal map brings them back.
+    shade(high)
+    shade(low, 50.0 if len(low.data.vertices) > 0.9 * len(high.data.vertices) else 180.0)
     me = low.data                    # for repairing the maps afterwards
     me.calc_loop_triangles()
     loops = np.array([t.loops[:] for t in me.loop_triangles], np.int32)
@@ -894,6 +946,7 @@ def stage_export():
         mod = lod.modifiers.new('d', 'DECIMATE')
         mod.ratio = ratio
         bpy.ops.object.modifier_apply(modifier=mod.name)
+        shade(lod)
         export_glb(target(f'model_LOD{i}.glb'), [lod])
         REPORT['lods'].append(dict(topology(lod), file=f'model_LOD{i}.glb'))
         bpy.data.objects.remove(lod)
