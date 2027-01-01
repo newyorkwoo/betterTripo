@@ -528,10 +528,11 @@ def split_uv_overlaps(low, res):
         for a in e:
             near[a] += [b for b in e if b != a]
 
+    fine = 2 * res  # a corner that folds over its island for a single texel already shows as a fleck
+
     def cells(ls):
-        """Pixels whose centre lies inside the face, a little in from its border."""
-        q = uv[ls] * res
-        q = q.mean(0) + 0.9 * (q - q.mean(0))
+        """Half texels whose centre lies inside the face: faces side by side never claim the same one."""
+        q = uv[ls] * fine
         lo, hi = np.floor(q.min(0)).astype(int), np.ceil(q.max(0)).astype(int)
         gx, gy = np.meshgrid(np.arange(lo[0], hi[0]) + 0.5, np.arange(lo[1], hi[1]) + 0.5)
         out = np.zeros(gx.shape, bool)
@@ -541,9 +542,10 @@ def split_uv_overlaps(low, res):
                 out ^= cross & (gx < (b[0] - a[0]) * (gy - a[1]) / (b[1] - a[1]) + a[0])
         return gx[out].astype(int), gy[out].astype(int)
 
+    corners = [set(vert[ls].tolist()) for ls in polys]
     size = np.array([np.ptp(uv[ls], axis=0).prod() for ls in polys])
     chart = np.full(len(polys), -1)
-    owner = np.full((res + 1, res + 1), -1, np.int32)
+    owner = np.full((fine + 1, fine + 1), -1, np.int32)  # the face drawn there last
     count = 0
     for seed in np.argsort(-size):
         if chart[seed] >= 0:
@@ -553,11 +555,13 @@ def split_uv_overlaps(low, res):
         while queue:
             i = queue.popleft()
             gx, gy = cells(polys[i])
-            if len(gx) and i != seed and (owner[gy, gx] == count).sum() > max(1, 0.01 * len(gx)):
+            under = np.unique(owner[gy, gx])
+            # a fold between two faces that touch stays: their colours meet there anyway
+            if i != seed and any(j >= 0 and chart[j] == count and not corners[i] & corners[j] for j in under.tolist()):
                 chart[i] = -1
                 refused.add(i)
                 continue
-            owner[gy, gx] = count
+            owner[gy, gx] = i
             for j in near[i]:
                 if chart[j] < 0 and j not in refused:
                     chart[j] = count

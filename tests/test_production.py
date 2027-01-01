@@ -440,6 +440,40 @@ class Tools(unittest.TestCase):
         self.assertLess(np.abs(out[layer == 0] - out[layer == 1]).max(), 0.25)  # layers that touch
         np.testing.assert_allclose(out[layer == 2], W[layer == 2])              # hair far away is left alone
 
+    def test_corner_folding_over_its_island_gets_its_own_texture(self):
+        # A strip whose last triangle bends back and covers a far one with its tip, by less than a tenth of its size.
+        import ast
+        from types import SimpleNamespace as N
+        path = os.path.join(os.path.dirname(__file__), '..', 'hy3dgen', 'production', 'blender_worker.py')
+        tree = ast.parse(open(path, encoding='utf-8').read())
+        f = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'split_uv_overlaps']
+        space = dict(np=np, bpy=None, edit_mesh=lambda *a: None)
+        exec(compile(ast.Module(f, []), path, 'exec'), space)
+
+        def moved(tip):
+            pts = np.array([[0, 0], [20, 0], [20, 20], [0, 20], [40, 0], [40, 20], [30, 40], tip,
+                            [-20, 0], [-20, 20]], float) / 64 + .35
+            faces = [(0, 1, 2, 3), (1, 4, 5, 2), (2, 5, 6), (2, 6, 7), (8, 0, 3, 9)]
+            loops, at = [v for q in faces for v in q], 0
+            polys = []
+            for q in faces:
+                polys.append(N(loop_indices=range(at, at + len(q))))
+                at += len(q)
+            uv = pts[loops].astype(np.float32).ravel()
+
+            class Data(list):
+                def foreach_get(self, name, out):
+                    out[:] = uv if name == 'uv' else loops
+
+                def foreach_set(self, name, v):
+                    uv[:] = v
+            me = N(loops=Data(loops), polygons=polys, update=lambda: None,
+                   uv_layers=N(active=N(data=Data(loops))))
+            return space['split_uv_overlaps'](N(data=me), 64)
+        self.assertEqual(moved([10, 40]), 0)   # beside the strip
+        self.assertEqual(moved([5, 16]), 0)    # over a face it shares a corner with: the colours meet there anyway
+        self.assertEqual(moved([-2, 19]), 1)   # the tip lies on the far face
+
     def test_unseen_texture_is_filled_along_the_surface(self):
         # Two balls share an atlas: a blue one with an unseen side, next to it a red one.
         import xatlas
