@@ -670,16 +670,17 @@ def tighten_fingers(vertices, skeleton, idx, w):
         group = list(skeleton.subtree(hand))
         total = full[:, group].sum(1)
         on = np.nonzero(total > 1e-6)[0]
-        dist, first, second = [], [], []
+        dist, first, second, along = [], [], [], []
         for f in FINGERS:
             a, m, b = (pos[names.index(f'{side}_{f}_{e}')] for e in ('1', '2', 'end'))
             u = (b - a) / max(np.linalg.norm(b - a), 1e-9)
             t = (V[on] - a) @ u
             dist.append(np.linalg.norm(V[on] - a - np.clip(t, 0, np.linalg.norm(b - a))[:, None] * u, axis=1) / H)
+            along.append(t / H)
             half = 0.008 if f == 'Thumb' else 0.005
             first.append(step((t / H / half + 1) / 2))
             second.append(step(((V[on] - m) @ u / H / half + 1) / 2))
-        dist, first, second = map(np.array, (dist, first, second))
+        dist, first, second, along = map(np.array, (dist, first, second, along))
         near, row = dist.argmin(0), np.arange(len(on))
         reach = np.where(near == 0, 0.02, 0.016)
         s1 = first[near, row] * step((reach - dist[near, row]) / 0.005 + 1)
@@ -690,6 +691,16 @@ def tighten_fingers(vertices, skeleton, idx, w):
             q = near == j
             full[on[q], names.index(f'{side}_{f}_1')] = (total[on] * s1 * (1 - s2))[q]
             full[on[q], names.index(f'{side}_{f}_2')] = (total[on] * s1 * s2)[q]
+        # the web between two fingers follows both, or it tears when only one of them bends
+        other = dist.copy()
+        other[0], other[near, row] = np.inf, np.inf
+        mate = other.argmin(0)
+        web = 0.5 * step(1 - (other[mate, row] - dist[near, row]) / 0.004) * (1 - step((along[near, row] - 0.015) / 0.006))
+        for q in np.nonzero((near > 0) & (web > 1e-3))[0]:
+            for e in '12':
+                a, b = (names.index(f'{side}_{FINGERS[x]}_{e}') for x in (near[q], mate[q]))
+                full[on[q], b] = full[on[q], a] * web[q]
+                full[on[q], a] *= 1 - web[q]
     new = np.argsort(-full, 1, kind='stable')[:, :k]
     top = np.take_along_axis(full, new, 1)
     return new.astype(idx.dtype), (top / np.maximum(top.sum(1, keepdims=True), 1e-9)).astype(np.float32)

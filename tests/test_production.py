@@ -159,6 +159,24 @@ class Tools(unittest.TestCase):
             for name, z in depth.items():
                 for part in ('1', '2', 'end'):
                     self.assertLess(abs(out.positions[out.index(f'{side}_{name}_{part}')][2] - z), 0.01)
+        # the web between two fingers follows both of them, further down each finger is on its own
+        from hy3dgen.rigging.skinning import tighten_fingers
+        a, b = (out.positions[out.index(f'L_{k}_1')] for k in ('Index', 'Middle'))
+        ends = [out.positions[out.index(f'L_{k}_end')] - q for k, q in (('Index', a), ('Middle', b))]
+        down = [e / np.linalg.norm(e) for e in ends]
+        H = 2.0
+        web = (a + down[0] * .01 * H + b + down[1] * .01 * H) / 2
+        side = np.array([a + down[0] * .03 * H, b + down[1] * .03 * H])
+        pts = np.concatenate([[web + [0, 0, 1e-4], web - [0, 0, 1e-4]], side, [[0, 0, 0], [0, H, 0]]])
+        i, w = tighten_fingers(pts, out, np.tile([out.index('L_Hand'), 0, 1, 2], (len(pts), 1)),
+                               np.tile([1., 0, 0, 0], (len(pts), 1)))
+        share = lambda q, k: sum(w[q][np.isin(i[q], [out.index(f'L_{k}_{e}') for e in '12'])])
+        np.testing.assert_allclose(w.sum(1), 1, atol=1e-5)
+        self.assertLess(abs(share(0, 'Index') - share(0, 'Middle')), 0.1)
+        self.assertGreater(share(0, 'Index'), 0.1)
+        self.assertLess(abs(share(0, 'Index') - share(1, 'Index')), 0.05)  # no jump across the middle
+        self.assertGreater(share(2, 'Index'), 0.95)
+        self.assertGreater(share(3, 'Middle'), 0.95)
         # the thumb parts from the palm above the wrist joint: it still belongs to the hand
         thumb = np.minimum(rod([0, .54, 0], [0, .50, .1], .012), rod([0, .50, .1], [0, .38, .1], .012))
         verts, faces, _, _ = marching_cubes(np.minimum(palm, thumb), 0)
@@ -402,6 +420,14 @@ class Tools(unittest.TestCase):
         self.assertGreater(np.abs(clips['jump'][0][:, j] - np.eye(3)).max(), 0.05)
         np.testing.assert_allclose(clips['run'][0][0], clips['run'][0][-1], atol=1e-6)
         self.assertLess(report['roll']['hair_below_floor_pct'], report['roll']['hair_below_floor_pct_rigid'])
+        # roots go where the head goes, but the loose ends are held above the floor
+        from hy3dgen.rigging.motions import skin
+        V, (R, T), lead = np.asarray(m.vertices), clips['roll'], rig['joint_weights'].argmax(1)[:, None]
+        loose = np.isin(np.take_along_axis(rig['joint_indices'], lead, 1)[:, 0], rig['chains'][:, 1:])
+        sunk = max((V[~rig['hanging'], 1].min() - skin(V[loose], rig['joint_indices'][loose], rig['joint_weights'][loose],
+                                                       rig['positions'], rig['parents'], R[f], T[f])[:, 1]).max()
+                   for f in range(len(R)))
+        self.assertLess(sunk, 0.008 * np.ptp(V[:, 1]))
         self.assertIsNone(build(m.vertices, m.faces, idx[:, None], w, names, parents, pos, np.zeros_like(hair)))
 
     def test_overlapping_strands_move_together(self):

@@ -262,8 +262,9 @@ def add_hair_motion(rig, V, F, clips, report):
     H = np.ptp(V[:, 1])
     n_body = int(rig['chains'].min())
     ground = V[~rig['hanging'], 1].min()
-    rig['clearance'] = clearance(rig, V)
+    spare = clearance(rig, V)
     hang = rig['hanging']
+    owner = np.take_along_axis(rig['joint_indices'][hang], rig['joint_weights'][hang].argmax(1)[:, None], 1)[:, 0]
     E = np.unique(np.sort(np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]]), 1), axis=0)
     rest = np.linalg.norm(V[E[:, 0]] - V[E[:, 1]], axis=1)
     floor = np.median(rest)
@@ -273,9 +274,21 @@ def add_hair_motion(rig, V, F, clips, report):
         full = np.tile(np.eye(3), (n, len(names), 1, 1))
         full[:, :n_body] = R[:, :n_body]
         world = [world_transforms(pos, parents, full[f], T[f]) for f in range(n)]
-        local = simulate(rig, np.array([g for g, _ in world]), np.array([t for _, t in world]), H, ground, FPS,
-                         loop=CLIPS[clip][2])
-        full[:, rig['chains'][:, :-1]] = local
+        rig['clearance'] = spare
+        for attempt in range(3):
+            local = simulate(rig, np.array([g for g, _ in world]), np.array([t for _, t in world]), H, ground, FPS,
+                             loop=CLIPS[clip][2])
+            full[:, rig['chains'][:, :-1]] = local
+            if attempt == 2:
+                break
+            # a lock lying on the floor twists and blends with its neighbours: hold each piece higher by what it sank
+            sunk = np.zeros(len(names))
+            for f in range(n):
+                P = skin(V[hang], rig['joint_indices'][hang], rig['joint_weights'][hang], pos, parents, full[f], T[f])
+                np.maximum.at(sunk, owner, ground - P[:, 1])
+            if sunk.max() < 0.003 * H:
+                break
+            rig['clearance'] = rig['clearance'] + np.minimum(sunk[rig['chains'][:, :-1]], 0.03 * H)
         torn, p99, below, rigid = [], [], 0.0, 0.0
         for f in range(n):
             P = skin(V, rig['joint_indices'], rig['joint_weights'], pos, parents, full[f], T[f])
